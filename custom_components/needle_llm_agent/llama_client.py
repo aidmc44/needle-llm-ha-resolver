@@ -38,9 +38,45 @@ def normalize_llama_base_url(raw_url: str) -> str:
     return url
 
 
+def _sanitize_json_schema(obj: Any) -> Any:
+    """Recursively strip non-JSON-serializable sentinels (e.g. voluptuous UNSUPPORTED)."""
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for key, val in obj.items():
+            # Skip voluptuous_openapi.UNSUPPORTED or any non-serializable sentinel
+            if type(val).__name__ == "_Unsupported":
+                continue
+            sanitized = _sanitize_json_schema(val)
+            if sanitized is not _DROP_SENTINEL:
+                cleaned[str(key)] = sanitized
+        return cleaned
+    if isinstance(obj, (list, tuple)):
+        items = []
+        for item in obj:
+            if type(item).__name__ == "_Unsupported":
+                continue
+            sanitized = _sanitize_json_schema(item)
+            if sanitized is not _DROP_SENTINEL:
+                items.append(sanitized)
+        return items
+    if type(obj).__name__ == "_Unsupported":
+        return _DROP_SENTINEL
+    # Fallback for Enums or custom scalar types
+    return str(obj)
+
+
+_DROP_SENTINEL = object()
+
+
 def _format_tool_schema(tool: llm.Tool, custom_serializer: Any | None) -> dict[str, Any]:
-    """Convert a Home Assistant llm.Tool into an OpenAI function tool schema."""
-    parameters = convert(tool.parameters, custom_serializer=custom_serializer)
+    """Convert a Home Assistant llm.Tool into a JSON-safe OpenAI function tool schema."""
+    serializer = custom_serializer or getattr(llm, "selector_serializer", None)
+    raw_parameters = convert(tool.parameters, custom_serializer=serializer)
+    parameters = _sanitize_json_schema(raw_parameters)
+    if not isinstance(parameters, dict):
+        parameters = {"type": "object", "properties": {}}
     return {
         "type": "function",
         "function": {

@@ -192,6 +192,9 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
         entity_id = state.entity_id
         if not async_should_expose(hass, conversation.DOMAIN, entity_id):
             continue
+        # Skip unavailable entities so Needle's prompt stays compact and focused on live devices
+        if state.state == "unavailable":
+            continue
 
         area_id, area_name = _get_entity_area_name(entity_id, ent_reg, dev_reg, area_reg)
         item = (state, area_id, area_name)

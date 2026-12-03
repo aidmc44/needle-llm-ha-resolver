@@ -4,13 +4,13 @@
   "codeowners": [],
   "config_flow": true,
   "dependencies": ["conversation"],
-  "documentation": "https://github.com/your-username/needle-llm-ha-agent",
+  "documentation": "https://github.com/aidmc44/needle-llm-ha-resolver",
   "integration_type": "service",
   "iot_class": "local_polling",
-  "issue_tracker": "https://github.com/your-username/needle-llm-ha-agent/issues",
+  "issue_tracker": "https://github.com/aidmc44/needle-llm-ha-resolver/issues",
   "requirements": [
     "cactus-compute>=4.3.1",
     "voluptuous-openapi>=0.1.0"
   ],
-  "version": "0.1.0"
+  "version": "0.1.1"
 }

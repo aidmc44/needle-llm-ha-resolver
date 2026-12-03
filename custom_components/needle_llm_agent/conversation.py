@@ -120,6 +120,7 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
         escalation_reason = "needle_disabled"
         needle_confidence: float | None = None
         needle_latency_ms: float = 0.0
+        needle_calls: list[dict[str, Any]] = []
 
         # ------------------------------------------------------------------
         # Stage 2: Cactus Needle 3 (fast local tool-calling router)
@@ -137,6 +138,7 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
                 )
                 needle_confidence = needle_res.confidence
                 needle_latency_ms = round(needle_res.latency_ms, 2)
+                needle_calls = needle_res.function_calls
 
                 if needle_res.handled:
                     actions, validation_err = validate_calls(
@@ -185,10 +187,11 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
         # Stage 3: llama.cpp Server Fallback (with HA Assist LLM Tools)
         # ------------------------------------------------------------------
         _LOGGER.debug(
-            "Escalating '%s' to llama.cpp (reason=%s, needle_confidence=%s)",
+            "Escalating '%s' to llama.cpp (reason=%s, needle_confidence=%s, needle_calls=%s)",
             user_input.text,
             escalation_reason,
             needle_confidence,
+            needle_calls,
         )
 
         prompt = str(self._option(CONF_PROMPT, DEFAULT_PROMPT))

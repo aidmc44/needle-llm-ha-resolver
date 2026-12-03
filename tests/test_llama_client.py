@@ -14,6 +14,7 @@ from homeassistant.helpers import llm
 from custom_components.needle_llm_agent.llama_client import (
     LlamaAuthError,
     LlamaCppClient,
+    _format_tool_schema,
     _ThinkTagStreamSplitter,
     normalize_llama_base_url,
 )
@@ -167,3 +168,25 @@ async def test_non_streaming_and_models_auth_error() -> None:
 
     with pytest.raises(LlamaAuthError):
         await client.async_list_models()
+
+
+def test_format_tool_schema_strips_voluptuous_unsupported() -> None:
+    import voluptuous_openapi as vo
+
+    tool = llm.Tool(
+        name="WeirdTool",
+        description="Has unsupported validator",
+        parameters=vol.Schema({vol.Required("name"): str, vol.Optional("extra"): object}),
+    )
+
+    def _bad_serializer(val: Any) -> Any:
+        if val is object:
+            return {"type": vo.UNSUPPORTED, "custom": vo.UNSUPPORTED}
+        return vo.UNSUPPORTED
+
+    formatted = _format_tool_schema(tool, _bad_serializer)
+    # Must serialize cleanly to JSON without TypeError
+    dumped = json.dumps(formatted)
+    assert "WeirdTool" in dumped
+    assert "_Unsupported" not in dumped
+
