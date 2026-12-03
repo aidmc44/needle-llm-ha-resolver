@@ -10,7 +10,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
@@ -157,6 +157,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if getattr(hass, "is_running", True):
         _schedule_background_refresh(hass, entry)
     else:
+        @callback
         def _on_ha_started(_event: Event) -> None:
             _schedule_background_refresh(hass, entry)
 
