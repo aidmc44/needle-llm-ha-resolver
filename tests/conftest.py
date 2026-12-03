@@ -332,10 +332,27 @@ def _install_ha_stubs() -> None:
 
     class ConversationEntity:
         hass: Any
+        entity_id: str = "conversation.needle_llm_agent"
+
+    async def async_converse(
+        hass: Any,
+        text: str,
+        conversation_id: str | None = None,
+        context: Any = None,
+        language: str = "en",
+        agent_id: str | None = None,
+        device_id: str | None = None,
+        satellite_id: str | None = None,
+        extra_system_prompt: str | None = None,
+    ) -> ConversationResult:
+        resp = IntentResponse(language=language)
+        resp.async_set_speech(f"delegated:{agent_id}:{text}")
+        return ConversationResult(response=resp, conversation_id=conversation_id)
 
     ha_conv.DOMAIN = "conversation"  # type: ignore[attr-defined]
     ha_conv.MATCH_ALL = "*"  # type: ignore[attr-defined]
     ha_conv.ConversationEntity = ConversationEntity  # type: ignore[attr-defined]
+    ha_conv.async_converse = async_converse  # type: ignore[attr-defined]
     ha_conv.ConversationEntityFeature = ConversationEntityFeature  # type: ignore[attr-defined]
     ha_conv.ConversationInput = ConversationInput  # type: ignore[attr-defined]
     ha_conv.ConversationResult = ConversationResult  # type: ignore[attr-defined]
@@ -381,6 +398,8 @@ def _install_ha_stubs() -> None:
 
     for sel_name in (
         "BooleanSelector",
+        "EntitySelector",
+        "EntitySelectorConfig",
         "NumberSelector",
         "NumberSelectorConfig",
         "NumberSelectorMode",

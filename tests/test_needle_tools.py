@@ -141,3 +141,24 @@ async def test_state_query_formatting_temperature_and_status(sample_hass: FakeHa
     assert err2 is None
     reply2 = await async_execute_actions(sample_hass, actions2)
     assert "Front Door is locked" in reply2
+
+
+def test_parameterized_scripts_excluded_from_needle() -> None:
+    from homeassistant.core import State
+
+    hass = FakeHass(
+        states=[
+            State("script.goodnight", "off", {"friendly_name": "Goodnight"}),
+            State(
+                "script.set_wake_up_alarm",
+                "off",
+                {"friendly_name": "Set wake-up alarm", "fields": {"alarm_datetime": {}}},
+            ),
+        ],
+        exposed={"script.goodnight", "script.set_wake_up_alarm"},
+    )
+    toolset = build_needle_toolset(hass)
+    scene_targets = toolset.target_map["activate_scene_or_script"]
+    assert "Goodnight" in scene_targets
+    assert "Set wake-up alarm" not in scene_targets
+

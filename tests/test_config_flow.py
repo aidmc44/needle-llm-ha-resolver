@@ -14,11 +14,15 @@ from custom_components.needle_llm_agent.config_flow import (
     NeedleLLMAgentOptionsFlow,
 )
 from custom_components.needle_llm_agent.const import (
+    CONF_FALLBACK_AGENT_ID,
+    CONF_FALLBACK_MODE,
     CONF_LLAMA_BASE_URL,
     CONF_LLAMA_MODEL,
     CONF_NEEDLE_ENABLED,
     CONF_NEEDLE_MODE,
     CONF_NEEDLE_URL,
+    FALLBACK_MODE_AGENT,
+    FALLBACK_MODE_DIRECT,
     NEEDLE_MODE_HTTP,
     NEEDLE_MODE_LOCAL,
 )
@@ -60,6 +64,7 @@ async def test_config_flow_local_mode_autodiscovers_model(sample_hass: FakeHass)
     ):
         result = await flow.async_step_user(
             {
+                CONF_FALLBACK_MODE: FALLBACK_MODE_DIRECT,
                 CONF_LLAMA_BASE_URL: "http://192.168.1.50:8080",
                 CONF_NEEDLE_MODE: NEEDLE_MODE_LOCAL,
             }
@@ -69,6 +74,18 @@ async def test_config_flow_local_mode_autodiscovers_model(sample_hass: FakeHass)
     assert result["data"][CONF_LLAMA_BASE_URL] == "http://192.168.1.50:8080/v1"
     assert result["data"][CONF_LLAMA_MODEL] == "qwen3-8b-q4"
     assert result["data"][CONF_NEEDLE_MODE] == NEEDLE_MODE_LOCAL
+
+    # Agent delegation mode requires no llama.cpp URL check
+    agent_res = await flow.async_step_user(
+        {
+            CONF_FALLBACK_MODE: FALLBACK_MODE_AGENT,
+            CONF_FALLBACK_AGENT_ID: "conversation.models_qwen3_5_4b_q4_k_m_gguf",
+            CONF_NEEDLE_MODE: NEEDLE_MODE_LOCAL,
+        }
+    )
+    assert agent_res["type"] == "create_entry"
+    assert agent_res["data"][CONF_FALLBACK_MODE] == FALLBACK_MODE_AGENT
+    assert agent_res["data"][CONF_FALLBACK_AGENT_ID] == "conversation.models_qwen3_5_4b_q4_k_m_gguf"
 
 
 @pytest.mark.asyncio
@@ -81,7 +98,11 @@ async def test_config_flow_reports_llama_and_sidecar_errors(sample_hass: FakeHas
         new=AsyncMock(side_effect=LlamaConnectionError("down")),
     ):
         res = await flow.async_step_user(
-            {CONF_LLAMA_BASE_URL: "http://192.168.1.50:8080", CONF_NEEDLE_MODE: NEEDLE_MODE_LOCAL}
+            {
+                CONF_FALLBACK_MODE: FALLBACK_MODE_DIRECT,
+                CONF_LLAMA_BASE_URL: "http://192.168.1.50:8080",
+                CONF_NEEDLE_MODE: NEEDLE_MODE_LOCAL,
+            }
         )
     assert res["type"] == "form"
     assert res["errors"]["base"] == "cannot_connect_llama"
@@ -91,7 +112,11 @@ async def test_config_flow_reports_llama_and_sidecar_errors(sample_hass: FakeHas
         new=AsyncMock(side_effect=LlamaAuthError("bad key")),
     ):
         res_auth = await flow.async_step_user(
-            {CONF_LLAMA_BASE_URL: "http://192.168.1.50:8080", CONF_NEEDLE_MODE: NEEDLE_MODE_LOCAL}
+            {
+                CONF_FALLBACK_MODE: FALLBACK_MODE_DIRECT,
+                CONF_LLAMA_BASE_URL: "http://192.168.1.50:8080",
+                CONF_NEEDLE_MODE: NEEDLE_MODE_LOCAL,
+            }
         )
     assert res_auth["errors"]["base"] == "invalid_auth_llama"
 
@@ -107,6 +132,7 @@ async def test_config_flow_reports_llama_and_sidecar_errors(sample_hass: FakeHas
     ):
         res_http = await flow.async_step_user(
             {
+                CONF_FALLBACK_MODE: FALLBACK_MODE_DIRECT,
                 CONF_LLAMA_BASE_URL: "http://192.168.1.50:8080",
                 CONF_NEEDLE_MODE: NEEDLE_MODE_HTTP,
                 CONF_NEEDLE_URL: "http://192.168.1.50:8090",

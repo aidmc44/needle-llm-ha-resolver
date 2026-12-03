@@ -179,6 +179,35 @@ def _register_targets(
     return targets
 
 
+def _script_has_required_fields(hass: HomeAssistant, entity_id: str) -> bool:
+    """Return True if a script declares input fields (so Needle should not invoke it bare)."""
+    if not entity_id.startswith("script."):
+        return False
+    # 1. Check HA Script EntityComponent (stores ScriptEntity.fields)
+    data = getattr(hass, "data", None)
+    if isinstance(data, dict):
+        script_comp = data.get("script")
+        get_entity = getattr(script_comp, "get_entity", None)
+        if callable(get_entity):
+            script_ent = get_entity(entity_id)
+            if script_ent is not None and getattr(script_ent, "fields", None):
+                return True
+    # 2. Check registered service schema if present
+    services_obj = getattr(hass, "services", None)
+    if services_obj is not None:
+        raw_services = getattr(services_obj, "_services", None)
+        if isinstance(raw_services, dict):
+            svc_obj = raw_services.get("script", {}).get(entity_id.split(".", 1)[1])
+            schema = getattr(svc_obj, "schema", None)
+            if schema is not None:
+                schema_dict = getattr(schema, "schema", None)
+                if isinstance(schema_dict, dict) and len(schema_dict) > 0:
+                    return True
+    # 3. Check state attributes fallback
+    st = hass.states.get(entity_id)
+    return bool(st is not None and st.attributes.get("fields"))
+
+
 def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
     """Build compact Needle 3 JSON-schema tools from Assist-exposed HA entities."""
     ent_reg = er.async_get(hass)
@@ -213,6 +242,8 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
         elif domain == COVER_DOMAIN:
             covers.append(item)
         elif domain in SCENE_SCRIPT_DOMAINS:
+            if domain == "script" and _script_has_required_fields(hass, entity_id):
+                continue
             scenes_scripts.append(item)
 
         if domain in STATE_QUERY_DOMAINS:

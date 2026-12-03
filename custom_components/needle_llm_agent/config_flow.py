@@ -11,6 +11,8 @@ from homeassistant.core import callback
 from homeassistant.helpers import llm
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    EntitySelector,
+    EntitySelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -26,6 +28,8 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_CONFIDENCE_THRESHOLD,
+    CONF_FALLBACK_AGENT_ID,
+    CONF_FALLBACK_MODE,
     CONF_LLAMA_API_KEY,
     CONF_LLAMA_BASE_URL,
     CONF_LLAMA_MODEL,
@@ -45,6 +49,8 @@ from .const import (
     CONF_STRIP_THINK_TAGS,
     CONF_TEMPERATURE,
     DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_FALLBACK_AGENT_ID,
+    DEFAULT_FALLBACK_MODE,
     DEFAULT_LLAMA_API_KEY,
     DEFAULT_LLAMA_BASE_URL,
     DEFAULT_LLAMA_MODEL,
@@ -64,6 +70,8 @@ from .const import (
     DEFAULT_STRIP_THINK_TAGS,
     DEFAULT_TEMPERATURE,
     DOMAIN,
+    FALLBACK_MODE_AGENT,
+    FALLBACK_MODE_DIRECT,
     NEEDLE_MODE_HTTP,
     NEEDLE_MODE_LOCAL,
 )
@@ -89,31 +97,40 @@ class NeedleLLMAgentConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            llama_url = normalize_llama_base_url(user_input[CONF_LLAMA_BASE_URL])
-            api_key = user_input.get(CONF_LLAMA_API_KEY, "").strip()
-            model = user_input.get(CONF_LLAMA_MODEL, "").strip()
+            fallback_mode = user_input.get(CONF_FALLBACK_MODE, DEFAULT_FALLBACK_MODE)
+            fallback_agent_id = (user_input.get(CONF_FALLBACK_AGENT_ID) or "").strip()
+            raw_llama_url = (user_input.get(CONF_LLAMA_BASE_URL) or "").strip()
+            llama_url = normalize_llama_base_url(raw_llama_url) if raw_llama_url else ""
+            api_key = (user_input.get(CONF_LLAMA_API_KEY) or "").strip()
+            model = (user_input.get(CONF_LLAMA_MODEL) or "").strip()
             needle_mode = user_input.get(CONF_NEEDLE_MODE, DEFAULT_NEEDLE_MODE)
-            needle_url = user_input.get(CONF_NEEDLE_URL, "").strip()
+            needle_url = (user_input.get(CONF_NEEDLE_URL) or "").strip()
 
-            # 1. Validate llama.cpp connectivity
-            client = LlamaCppClient(
-                self.hass,
-                base_url=llama_url,
-                api_key=api_key,
-                timeout_seconds=15,
-            )
             discovered_models: list[str] = []
-            try:
-                discovered_models = await client.async_list_models()
-            except LlamaAuthError:
-                errors["base"] = "invalid_auth_llama"
-            except LlamaConnectionError:
-                errors["base"] = "cannot_connect_llama"
-            except Exception:
-                _LOGGER.exception("Unexpected error checking llama.cpp")
-                errors["base"] = "unknown"
+            if fallback_mode == FALLBACK_MODE_AGENT:
+                if not fallback_agent_id:
+                    errors[CONF_FALLBACK_AGENT_ID] = "fallback_agent_required"
+            else:
+                if not llama_url:
+                    errors[CONF_LLAMA_BASE_URL] = "cannot_connect_llama"
+                else:
+                    client = LlamaCppClient(
+                        self.hass,
+                        base_url=llama_url,
+                        api_key=api_key,
+                        timeout_seconds=15,
+                    )
+                    try:
+                        discovered_models = await client.async_list_models()
+                    except LlamaAuthError:
+                        errors["base"] = "invalid_auth_llama"
+                    except LlamaConnectionError:
+                        errors["base"] = "cannot_connect_llama"
+                    except Exception:
+                        _LOGGER.exception("Unexpected error checking llama.cpp")
+                        errors["base"] = "unknown"
 
-            # 2. Validate external Needle HTTP sidecar if selected
+            # Validate external Needle HTTP sidecar if selected
             if not errors and needle_mode == NEEDLE_MODE_HTTP:
                 if not needle_url:
                     errors[CONF_NEEDLE_URL] = "needle_url_required"
@@ -131,7 +148,9 @@ class NeedleLLMAgentConfigFlow(ConfigFlow, domain=DOMAIN):
                     model = discovered_models[0]
 
                 data = {
-                    CONF_LLAMA_BASE_URL: llama_url,
+                    CONF_FALLBACK_MODE: fallback_mode,
+                    CONF_FALLBACK_AGENT_ID: fallback_agent_id,
+                    CONF_LLAMA_BASE_URL: llama_url or DEFAULT_LLAMA_BASE_URL,
                     CONF_LLAMA_API_KEY: api_key,
                     CONF_LLAMA_MODEL: model,
                     CONF_NEEDLE_MODE: needle_mode,
@@ -145,6 +164,8 @@ class NeedleLLMAgentConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_NEEDLE_WEIGHTS_PATH: DEFAULT_NEEDLE_WEIGHTS_PATH,
                     CONF_NEEDLE_THREADS: DEFAULT_NEEDLE_THREADS,
                     CONF_NEEDLE_HTTP_TIMEOUT: DEFAULT_NEEDLE_HTTP_TIMEOUT,
+                    CONF_FALLBACK_MODE: fallback_mode,
+                    CONF_FALLBACK_AGENT_ID: fallback_agent_id,
                     CONF_LLM_HASS_API: llm.LLM_API_ASSIST,
                     CONF_PROMPT: DEFAULT_PROMPT,
                     CONF_TEMPERATURE: DEFAULT_TEMPERATURE,
@@ -162,6 +183,22 @@ class NeedleLLMAgentConfigFlow(ConfigFlow, domain=DOMAIN):
         schema = vol.Schema(
             {
                 vol.Required(
+                    CONF_FALLBACK_MODE,
+                    default=(user_input or {}).get(CONF_FALLBACK_MODE, DEFAULT_FALLBACK_MODE),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[FALLBACK_MODE_AGENT, FALLBACK_MODE_DIRECT],
+                        translation_key="fallback_mode",
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Optional(
+                    CONF_FALLBACK_AGENT_ID,
+                    default=(user_input or {}).get(
+                        CONF_FALLBACK_AGENT_ID, DEFAULT_FALLBACK_AGENT_ID
+                    ),
+                ): EntitySelector(EntitySelectorConfig(domain="conversation")),
+                vol.Optional(
                     CONF_LLAMA_BASE_URL,
                     default=(user_input or {}).get(
                         CONF_LLAMA_BASE_URL, DEFAULT_LLAMA_BASE_URL
@@ -203,7 +240,7 @@ class NeedleLLMAgentConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class NeedleLLMAgentOptionsFlow(OptionsFlow):
-    """Options flow for tuning Needle 3 routing and llama.cpp fallback."""
+    """Options flow for tuning Needle 3 routing and Stage 3 fallback."""
 
     def __init__(self, config_entry: ConfigEntry) -> None:
         self._config_entry = config_entry
@@ -221,15 +258,27 @@ class NeedleLLMAgentOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            fallback_mode = user_input.get(CONF_FALLBACK_MODE, FALLBACK_MODE_DIRECT)
+            fallback_agent_id = (user_input.get(CONF_FALLBACK_AGENT_ID) or "").strip()
             needle_mode = user_input.get(CONF_NEEDLE_MODE, DEFAULT_NEEDLE_MODE)
-            needle_url = user_input.get(CONF_NEEDLE_URL, "").strip()
-            llama_url = normalize_llama_base_url(user_input[CONF_LLAMA_BASE_URL])
-            user_input[CONF_LLAMA_BASE_URL] = llama_url
+            needle_url = (user_input.get(CONF_NEEDLE_URL) or "").strip()
+            raw_llama_url = (user_input.get(CONF_LLAMA_BASE_URL) or "").strip()
+            user_input[CONF_LLAMA_BASE_URL] = (
+                normalize_llama_base_url(raw_llama_url) if raw_llama_url else ""
+            )
             user_input[CONF_NEEDLE_URL] = needle_url
+            user_input[CONF_FALLBACK_AGENT_ID] = fallback_agent_id
 
-            if needle_mode == NEEDLE_MODE_HTTP and not needle_url:
+            if fallback_mode == FALLBACK_MODE_AGENT and not fallback_agent_id:
+                errors[CONF_FALLBACK_AGENT_ID] = "fallback_agent_required"
+
+            if not errors and needle_mode == NEEDLE_MODE_HTTP and not needle_url:
                 errors[CONF_NEEDLE_URL] = "needle_url_required"
-            elif needle_mode == NEEDLE_MODE_HTTP and user_input.get(CONF_NEEDLE_ENABLED, True):
+            elif (
+                not errors
+                and needle_mode == NEEDLE_MODE_HTTP
+                and user_input.get(CONF_NEEDLE_ENABLED, True)
+            ):
                 backend = HttpNeedleBackend(
                     self.hass,
                     base_url=needle_url,
@@ -243,7 +292,7 @@ class NeedleLLMAgentOptionsFlow(OptionsFlow):
             if not errors:
                 return self.async_create_entry(title="", data=user_input)
 
-        # Build available Home Assistant LLM APIs (Assist, etc.)
+        # Build available Home Assistant LLM APIs (Assist, Tools for Assist, etc.)
         hass_apis: list[SelectOptionDict] = [
             SelectOptionDict(label="No control (chat/knowledge only)", value="none")
         ]
@@ -253,6 +302,13 @@ class NeedleLLMAgentOptionsFlow(OptionsFlow):
         current_api = self._current(CONF_LLM_HASS_API, llm.LLM_API_ASSIST)
         if not current_api:
             current_api = "none"
+
+        current_fallback_mode = self._current(
+            CONF_FALLBACK_MODE,
+            FALLBACK_MODE_AGENT
+            if self._current(CONF_FALLBACK_AGENT_ID, "")
+            else FALLBACK_MODE_DIRECT,
+        )
 
         schema = vol.Schema(
             {
@@ -315,6 +371,20 @@ class NeedleLLMAgentOptionsFlow(OptionsFlow):
                     NumberSelectorConfig(min=2, max=60, step=1, mode=NumberSelectorMode.BOX)
                 ),
                 vol.Required(
+                    CONF_FALLBACK_MODE,
+                    default=current_fallback_mode,
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[FALLBACK_MODE_AGENT, FALLBACK_MODE_DIRECT],
+                        translation_key="fallback_mode",
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Optional(
+                    CONF_FALLBACK_AGENT_ID,
+                    default=self._current(CONF_FALLBACK_AGENT_ID, DEFAULT_FALLBACK_AGENT_ID),
+                ): EntitySelector(EntitySelectorConfig(domain="conversation")),
+                vol.Optional(
                     CONF_LLAMA_BASE_URL,
                     default=self._current(CONF_LLAMA_BASE_URL, DEFAULT_LLAMA_BASE_URL),
                 ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),

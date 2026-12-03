@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -43,7 +44,8 @@ class NeedleRuntimeData:
     """Runtime dependencies stored on a ConfigEntry."""
 
     needle_backend: NeedleBackend
-    llama_client: LlamaCppClient
+    llama_client: LlamaCppClient | None = None
+    delegated_conversations: deque[str] = field(default_factory=lambda: deque(maxlen=64))
 
 
 def _cfg(entry: ConfigEntry, key: str, default: Any) -> Any:
@@ -78,14 +80,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             weights_path=weights_path,
             threads=threads,
         )
-        _LOGGER.info("Needle LLM Agent configured in local in-process mode (cache=%s)", cache_dir)
+        _LOGGER.info(
+            "Needle LLM Agent configured in local in-process mode (cache=%s, threads=%d)",
+            cache_dir,
+            threads,
+        )
 
-    llama_client = LlamaCppClient(
-        hass,
-        base_url=str(_cfg(entry, CONF_LLAMA_BASE_URL, DEFAULT_LLAMA_BASE_URL)),
-        api_key=str(_cfg(entry, CONF_LLAMA_API_KEY, DEFAULT_LLAMA_API_KEY)),
-        timeout_seconds=int(_cfg(entry, CONF_LLAMA_TIMEOUT, DEFAULT_LLAMA_TIMEOUT)),
-    )
+    llama_base_url = str(_cfg(entry, CONF_LLAMA_BASE_URL, DEFAULT_LLAMA_BASE_URL) or "").strip()
+    llama_client: LlamaCppClient | None = None
+    if llama_base_url:
+        llama_client = LlamaCppClient(
+            hass,
+            base_url=llama_base_url,
+            api_key=str(_cfg(entry, CONF_LLAMA_API_KEY, DEFAULT_LLAMA_API_KEY)),
+            timeout_seconds=int(_cfg(entry, CONF_LLAMA_TIMEOUT, DEFAULT_LLAMA_TIMEOUT)),
+        )
 
     entry.runtime_data = NeedleRuntimeData(
         needle_backend=needle_backend,

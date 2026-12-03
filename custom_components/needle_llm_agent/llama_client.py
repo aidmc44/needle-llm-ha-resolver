@@ -39,35 +39,28 @@ def normalize_llama_base_url(raw_url: str) -> str:
 
 
 def _sanitize_json_schema(obj: Any) -> Any:
-    """Recursively strip non-JSON-serializable sentinels (e.g. voluptuous UNSUPPORTED)."""
+    """Recursively replace non-JSON-serializable sentinels (e.g. voluptuous UNSUPPORTED)."""
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
+    if type(obj).__name__ == "_Unsupported":
+        return {"type": "string"}
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for key, val in obj.items():
-            # Skip voluptuous_openapi.UNSUPPORTED or any non-serializable sentinel
             if type(val).__name__ == "_Unsupported":
+                if key == "type":
+                    cleaned[str(key)] = "string"
+                else:
+                    cleaned[str(key)] = {"type": "string"}
                 continue
-            sanitized = _sanitize_json_schema(val)
-            if sanitized is not _DROP_SENTINEL:
-                cleaned[str(key)] = sanitized
+            cleaned[str(key)] = _sanitize_json_schema(val)
         return cleaned
     if isinstance(obj, (list, tuple)):
-        items = []
-        for item in obj:
-            if type(item).__name__ == "_Unsupported":
-                continue
-            sanitized = _sanitize_json_schema(item)
-            if sanitized is not _DROP_SENTINEL:
-                items.append(sanitized)
-        return items
-    if type(obj).__name__ == "_Unsupported":
-        return _DROP_SENTINEL
-    # Fallback for Enums or custom scalar types
+        return [
+            {"type": "string"} if type(item).__name__ == "_Unsupported" else _sanitize_json_schema(item)
+            for item in obj
+        ]
     return str(obj)
-
-
-_DROP_SENTINEL = object()
 
 
 def _format_tool_schema(tool: llm.Tool, custom_serializer: Any | None) -> dict[str, Any]:

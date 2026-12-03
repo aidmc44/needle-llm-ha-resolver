@@ -1,4 +1,4 @@
-"""ConversationEntity implementing Stage 2 (Needle 3) -> Stage 3 (llama.cpp)."""
+"""ConversationEntity implementing Stage 2 (Needle 3) -> Stage 3 (Fallback Agent / llama.cpp)."""
 
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import llm
+from homeassistant.helpers import intent, llm
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     CONF_CONFIDENCE_THRESHOLD,
+    CONF_FALLBACK_AGENT_ID,
+    CONF_FALLBACK_MODE,
     CONF_LLAMA_MODEL,
     CONF_LLM_HASS_API,
     CONF_MAX_TOKENS,
@@ -26,6 +28,7 @@ from .const import (
     CONF_STRIP_THINK_TAGS,
     CONF_TEMPERATURE,
     DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_FALLBACK_AGENT_ID,
     DEFAULT_LLAMA_MODEL,
     DEFAULT_MAX_TOKENS,
     DEFAULT_NAME,
@@ -38,6 +41,8 @@ from .const import (
     DEFAULT_TEMPERATURE,
     DOMAIN,
     EVENT_ROUTED,
+    FALLBACK_MODE_AGENT,
+    FALLBACK_MODE_DIRECT,
     MAX_TOOL_ITERATIONS,
 )
 from .needle_tools import async_execute_actions, build_needle_toolset, validate_calls
@@ -55,7 +60,7 @@ async def async_setup_entry(
 
 
 class NeedleLLMConversationEntity(conversation.ConversationEntity):
-    """Conversation agent: Needle 3 local router with llama.cpp fallback."""
+    """Conversation agent: Needle 3 local router with HA Agent or llama.cpp fallback."""
 
     _attr_has_entity_name = True
     _attr_name = None
@@ -72,7 +77,11 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
 
     @property
     def supported_features(self) -> conversation.ConversationEntityFeature:
-        if self._option(CONF_NEEDLE_ENABLED, DEFAULT_NEEDLE_ENABLED) or self._get_llm_hass_api():
+        if (
+            self._option(CONF_NEEDLE_ENABLED, DEFAULT_NEEDLE_ENABLED)
+            or self._get_fallback_agent_id()
+            or self._get_llm_hass_api()
+        ):
             return conversation.ConversationEntityFeature.CONTROL
         return conversation.ConversationEntityFeature(0)
 
@@ -83,14 +92,40 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
             return self._entry.data[key]
         return default
 
+    def _get_fallback_mode(self) -> str:
+        # Backwards compatible: existing entries without CONF_FALLBACK_MODE default to direct_llama
+        # unless a fallback_agent_id is explicitly configured.
+        explicit = self._option(CONF_FALLBACK_MODE, None)
+        if explicit in (FALLBACK_MODE_AGENT, FALLBACK_MODE_DIRECT):
+            return str(explicit)
+        if self._option(CONF_FALLBACK_AGENT_ID, DEFAULT_FALLBACK_AGENT_ID):
+            return FALLBACK_MODE_AGENT
+        return FALLBACK_MODE_DIRECT
+
+    def _get_fallback_agent_id(self) -> str | None:
+        if self._get_fallback_mode() != FALLBACK_MODE_AGENT:
+            return None
+        agent_id = str(self._option(CONF_FALLBACK_AGENT_ID, DEFAULT_FALLBACK_AGENT_ID) or "").strip()
+        return agent_id or None
+
     def _get_llm_hass_api(self) -> list[str] | str | None:
         val = self._option(CONF_LLM_HASS_API, llm.LLM_API_ASSIST)
         if not val or val == "none":
             return None
         return val
 
-    def _is_multi_turn_followup(self, chat_log: conversation.ChatLog) -> bool:
-        """Return True if this conversation already has a prior assistant turn."""
+    def _is_multi_turn_followup(
+        self,
+        user_input: conversation.ConversationInput,
+        chat_log: conversation.ChatLog,
+    ) -> bool:
+        """Return True if this conversation already has a prior assistant/delegated turn."""
+        runtime = self._entry.runtime_data
+        if (
+            user_input.conversation_id
+            and user_input.conversation_id in runtime.delegated_conversations
+        ):
+            return True
         return any(
             isinstance(item, conversation.AssistantContent) for item in chat_log.content
         )
@@ -126,7 +161,7 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
         # Stage 2: Cactus Needle 3 (fast local tool-calling router)
         # ------------------------------------------------------------------
         if needle_enabled:
-            if skip_followup and self._is_multi_turn_followup(chat_log):
+            if skip_followup and self._is_multi_turn_followup(user_input, chat_log):
                 escalation_reason = "multi_turn_followup"
             else:
                 toolset = build_needle_toolset(self.hass)
@@ -151,7 +186,7 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
                             )
                         except Exception as err:  # noqa: BLE001
                             _LOGGER.warning(
-                                "Needle action execution failed (%s); escalating to llama.cpp",
+                                "Needle action execution failed (%s); escalating to Stage 3",
                                 err,
                             )
                             escalation_reason = f"needle_exec_error:{type(err).__name__}"
@@ -184,10 +219,80 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
                     escalation_reason = needle_res.escalation_reason or "needle_escalated"
 
         # ------------------------------------------------------------------
-        # Stage 3: llama.cpp Server Fallback (with HA Assist LLM Tools)
+        # Stage 3A: Delegate directly to an existing HA Conversation Agent
+        # (preserves 100% of native llama_cpp / Ollama / OpenAI behavior,
+        # satellite_id, device_id, LLM APIs, custom prompts, and alarms!)
         # ------------------------------------------------------------------
+        fallback_agent_id = self._get_fallback_agent_id()
+        if fallback_agent_id:
+            if fallback_agent_id in (user_input.agent_id, self.entity_id):
+                _LOGGER.error(
+                    "Fallback conversation agent %s points to Needle itself; refusing recursion",
+                    fallback_agent_id,
+                )
+                resp = intent.IntentResponse(language=user_input.language)
+                resp.async_set_speech(
+                    "Needle LLM Agent cannot fall back to itself. "
+                    "Please choose a different fallback conversation agent in options."
+                )
+                return conversation.ConversationResult(
+                    response=resp, conversation_id=user_input.conversation_id
+                )
+
+            _LOGGER.debug(
+                "Delegating '%s' to HA conversation agent %s "
+                "(reason=%s, needle_confidence=%s, needle_calls=%s)",
+                user_input.text,
+                fallback_agent_id,
+                escalation_reason,
+                needle_confidence,
+                needle_calls,
+            )
+            llm_start = time.perf_counter()
+            result = await conversation.async_converse(
+                hass=self.hass,
+                text=user_input.text,
+                conversation_id=user_input.conversation_id,
+                context=user_input.context,
+                language=user_input.language,
+                agent_id=fallback_agent_id,
+                device_id=user_input.device_id,
+                satellite_id=user_input.satellite_id,
+                extra_system_prompt=user_input.extra_system_prompt,
+            )
+            llm_latency_ms = round((time.perf_counter() - llm_start) * 1000.0, 2)
+
+            conv_id = result.conversation_id or user_input.conversation_id
+            if conv_id and conv_id not in runtime.delegated_conversations:
+                runtime.delegated_conversations.append(conv_id)
+
+            self._fire_route_event(
+                {
+                    "route": "fallback_agent",
+                    "fallback_agent_id": fallback_agent_id,
+                    "reason": escalation_reason,
+                    "text": user_input.text,
+                    "needle_confidence": needle_confidence,
+                    "needle_latency_ms": needle_latency_ms,
+                    "llm_latency_ms": llm_latency_ms,
+                }
+            )
+            return result
+
+        # ------------------------------------------------------------------
+        # Stage 3B: Direct llama.cpp HTTP Fallback (when no HA agent chosen)
+        # ------------------------------------------------------------------
+        if runtime.llama_client is None:
+            resp = intent.IntentResponse(language=user_input.language)
+            resp.async_set_speech(
+                "No fallback conversation agent or llama.cpp URL is configured."
+            )
+            return conversation.ConversationResult(
+                response=resp, conversation_id=user_input.conversation_id
+            )
+
         _LOGGER.debug(
-            "Escalating '%s' to llama.cpp (reason=%s, needle_confidence=%s, needle_calls=%s)",
+            "Escalating '%s' to direct llama.cpp (reason=%s, needle_confidence=%s, needle_calls=%s)",
             user_input.text,
             escalation_reason,
             needle_confidence,

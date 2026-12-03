@@ -3,22 +3,26 @@
     "step": {
       "user": {
         "title": "Connect Needle LLM Agent",
-        "description": "Configure your llama.cpp OpenAI-compatible server and choose how Cactus Needle 3 runs (in-process inside Home Assistant by default, or via an external HTTP sidecar container).",
+        "description": "Choose how Stage 3 falls back when Needle 3 doesn't handle a command: delegate directly to an existing Home Assistant Conversation Agent (recommended — keeps your exact llama.cpp / Ollama / OpenAI prompt, tools, and alarms), or connect directly to a llama.cpp HTTP server.",
         "data": {
-          "llama_base_url": "llama.cpp Base URL (OpenAI API)",
+          "fallback_mode": "Stage 3 Fallback Mode",
+          "fallback_agent_id": "Fallback HA Conversation Agent (recommended)",
+          "llama_base_url": "llama.cpp Base URL (only for Direct HTTP mode)",
           "llama_api_key": "llama.cpp API Key (optional)",
           "llama_model": "Model Name (optional — leave blank to auto-detect)",
           "needle_mode": "Needle 3 Execution Mode",
           "needle_url": "External Needle Sidecar URL (only for HTTP mode)"
         },
         "data_description": {
-          "llama_base_url": "Example: http://192.168.1.50:8080/v1 (your TrueNAS SCALE llama.cpp container)",
+          "fallback_agent_id": "Pick your existing Home Assistant LLM agent (e.g. your official llama.cpp conversation entity) to preserve all its prompts, Assist tools, and alarm support.",
+          "llama_base_url": "Example: http://192.168.1.50:8080/v1",
           "needle_mode": "Local runs Needle 3 directly inside Home Assistant (~35 MB weights cached in /config/.storage). HTTP calls an external Needle sidecar container.",
           "needle_url": "Example: http://192.168.1.50:8090"
         }
       }
     },
     "error": {
+      "fallback_agent_required": "Select a fallback Home Assistant Conversation Agent when Agent Delegation mode is selected.",
       "cannot_connect_llama": "Could not connect to the llama.cpp server. Verify the URL, port, and that llama-server is running.",
       "invalid_auth_llama": "Authentication failed with the llama.cpp server. Check the API key.",
       "cannot_connect_needle": "Could not connect to the external Needle HTTP sidecar (/health check failed).",
@@ -33,7 +37,7 @@
     "step": {
       "init": {
         "title": "Needle LLM Agent Options",
-        "description": "Tune Needle 3 routing thresholds and llama.cpp fallback settings.",
+        "description": "Tune Needle 3 routing thresholds and Stage 3 fallback settings.",
         "data": {
           "needle_enabled": "Enable Needle 3 local router stage",
           "needle_mode": "Needle 3 Execution Mode",
@@ -42,22 +46,25 @@
           "strict_grounding": "Require strict grounding (escalate ungrounded/negated calls)",
           "skip_needle_on_followup": "Skip Needle on multi-turn LLM follow-ups",
           "needle_weights_path": "Custom Needle .cact weights path (optional)",
-          "needle_threads": "Needle CPU threads (0 = auto)",
+          "needle_threads": "Needle CPU threads (0 = auto, 2 recommended to leave CPU for Whisper)",
           "needle_http_timeout": "External Needle timeout (seconds)",
-          "llama_base_url": "llama.cpp Base URL",
-          "llama_api_key": "llama.cpp API Key (optional)",
-          "llama_model": "llama.cpp Model Name (optional)",
-          "llm_hass_api": "Allow llama.cpp to control Home Assistant",
-          "prompt": "llama.cpp System Prompt",
-          "temperature": "llama.cpp Temperature",
-          "max_tokens": "llama.cpp Max Response Tokens",
-          "llama_timeout": "llama.cpp Request Timeout (seconds)",
-          "streaming": "Stream responses from llama.cpp",
-          "strip_think_tags": "Strip <think>...</think> reasoning blocks before speaking"
+          "fallback_mode": "Stage 3 Fallback Mode",
+          "fallback_agent_id": "Fallback HA Conversation Agent",
+          "llama_base_url": "Direct llama.cpp Base URL",
+          "llama_api_key": "Direct llama.cpp API Key (optional)",
+          "llama_model": "Direct llama.cpp Model Name (optional)",
+          "llm_hass_api": "Direct llama.cpp: Allow controlling Home Assistant",
+          "prompt": "Direct llama.cpp: System Prompt",
+          "temperature": "Direct llama.cpp: Temperature",
+          "max_tokens": "Direct llama.cpp: Max Response Tokens",
+          "llama_timeout": "Direct llama.cpp: Request Timeout (seconds)",
+          "streaming": "Direct llama.cpp: Stream responses",
+          "strip_think_tags": "Direct llama.cpp: Strip <think>...</think> reasoning blocks"
         }
       }
     },
     "error": {
+      "fallback_agent_required": "Select a fallback Home Assistant Conversation Agent when Agent Delegation mode is selected.",
       "cannot_connect_llama": "Could not connect to the llama.cpp server.",
       "cannot_connect_needle": "Could not connect to the external Needle HTTP sidecar.",
       "needle_url_required": "External Needle sidecar URL is required in HTTP mode."
@@ -68,6 +75,12 @@
       "options": {
         "local": "Local (in-process inside Home Assistant)",
         "http": "External HTTP Sidecar Container"
+      }
+    },
+    "fallback_mode": {
+      "options": {
+        "agent": "Delegate to existing HA Conversation Agent (Recommended)",
+        "direct_llama": "Direct llama.cpp OpenAI HTTP Client"
       }
     }
   }
