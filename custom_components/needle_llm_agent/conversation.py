@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import intent, llm
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_CONFIDENCE_THRESHOLD,
@@ -157,16 +158,18 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
         needle_latency_ms: float = 0.0
         needle_calls: list[dict[str, Any]] = []
 
+        clean_text = user_input.text.strip()
+
         # ------------------------------------------------------------------
         # Stage 2: Cactus Needle 3 (fast local tool-calling router)
         # ------------------------------------------------------------------
-        if needle_enabled:
+        if needle_enabled and clean_text:
             if skip_followup and self._is_multi_turn_followup(user_input, chat_log):
                 escalation_reason = "multi_turn_followup"
             else:
                 toolset = build_needle_toolset(self.hass)
                 needle_res = await runtime.needle_backend.async_route(
-                    user_input.text,
+                    clean_text,
                     toolset,
                     confidence_threshold=threshold,
                     strict_grounding=strict_grounding,
@@ -248,17 +251,30 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
                 needle_confidence,
                 needle_calls,
             )
+            now_local = dt_util.now()
+            stage3_guidance = (
+                f"Current local date and time: {now_local.strftime('%Y-%m-%d %H:%M %Z (%A)')}. "
+                "Always use this exact current year/date when setting alarms or schedules. "
+                "Respond in 1 to 2 short plain spoken sentences with no markdown, "
+                "no bullet lists, and no verbose troubleshooting."
+            )
+            combined_extra_prompt = (
+                f"{user_input.extra_system_prompt}\n{stage3_guidance}"
+                if user_input.extra_system_prompt
+                else stage3_guidance
+            )
+
             llm_start = time.perf_counter()
             result = await conversation.async_converse(
                 hass=self.hass,
-                text=user_input.text,
+                text=clean_text or user_input.text,
                 conversation_id=user_input.conversation_id,
                 context=user_input.context,
                 language=user_input.language,
                 agent_id=fallback_agent_id,
                 device_id=user_input.device_id,
                 satellite_id=user_input.satellite_id,
-                extra_system_prompt=user_input.extra_system_prompt,
+                extra_system_prompt=combined_extra_prompt,
             )
             llm_latency_ms = round((time.perf_counter() - llm_start) * 1000.0, 2)
 

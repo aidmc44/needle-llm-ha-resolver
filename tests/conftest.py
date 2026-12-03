@@ -48,6 +48,8 @@ def _install_ha_stubs() -> None:
     ha_llm = _mod("homeassistant.helpers.llm")
     ha_intent = _mod("homeassistant.helpers.intent")
     ha_sel = _mod("homeassistant.helpers.selector")
+    ha_util = _pkg("homeassistant.util")
+    ha_dt = _mod("homeassistant.util.dt")
 
     # Wire parent attributes
     ha.const = ha_const  # type: ignore[attr-defined]
@@ -56,6 +58,12 @@ def _install_ha_stubs() -> None:
     ha.config_entries = ha_cfg  # type: ignore[attr-defined]
     ha.components = ha_comp  # type: ignore[attr-defined]
     ha.helpers = ha_helpers  # type: ignore[attr-defined]
+    ha.util = ha_util  # type: ignore[attr-defined]
+    ha_util.dt = ha_dt  # type: ignore[attr-defined]
+
+    from datetime import UTC, datetime
+
+    ha_dt.now = lambda: datetime.now(UTC)  # type: ignore[attr-defined]
     ha_comp.conversation = ha_conv  # type: ignore[attr-defined]
     ha_comp.homeassistant = ha_ha  # type: ignore[attr-defined]
     ha_ha.exposed_entities = ha_exp  # type: ignore[attr-defined]

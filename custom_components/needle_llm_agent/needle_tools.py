@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components import conversation
@@ -20,6 +21,7 @@ from homeassistant.helpers import (
 from homeassistant.helpers import (
     entity_registry as er,
 )
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CLIMATE_DOMAIN,
@@ -78,6 +80,7 @@ class NeedleToolset:
     fingerprint: str
     temp_unit: str
     default_thermostat: TargetRef | None = None
+    alarm_backend: str | None = None  # "script.set_wake_up_alarm" or "wake_up_alarm.add_alarm"
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,19 @@ def _register_targets(
         targets[label] = TargetRef(label=label, entity_ids=eids, domains=doms)
 
     return targets
+
+
+def _detect_alarm_backend(hass: HomeAssistant) -> str | None:
+    """Detect whether Home Assistant has a wake-up alarm script or wake_up_alarm integration."""
+    if hass.states.get("script.set_wake_up_alarm") is not None:
+        return "script.set_wake_up_alarm"
+    services_obj = getattr(hass, "services", None)
+    has_service = getattr(services_obj, "has_service", None)
+    if callable(has_service) and has_service("wake_up_alarm", "add_alarm"):
+        return "wake_up_alarm.add_alarm"
+    if hass.states.get("sensor.next_alarm") is not None:
+        return "wake_up_alarm.add_alarm"
+    return None
 
 
 def _script_has_required_fields(hass: HomeAssistant, entity_id: str) -> bool:
@@ -501,6 +517,47 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
             }
         )
 
+    # 7. Wake-up Alarm (when wake_up_alarm integration or set_wake_up_alarm script is present)
+    alarm_backend = _detect_alarm_backend(hass)
+    if alarm_backend is not None:
+        tools.append(
+            {
+                "name": "set_alarm",
+                "description": (
+                    "Set a wake-up alarm for a stated clock time (hour and optional minute/am/pm). "
+                    "Never use this for lights, timers, or other devices."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "hour": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 23,
+                            "description": "Alarm hour (1 to 12 with am/pm, or 0 to 23 in 24-hour time).",
+                        },
+                        "minute": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 59,
+                            "description": "Alarm minute (0 to 59); omit if on the hour.",
+                        },
+                        "meridiem": {
+                            "type": "string",
+                            "enum": ["am", "pm"],
+                            "description": "Include am or pm when spoken.",
+                        },
+                        "day": {
+                            "type": "string",
+                            "enum": ["today", "tomorrow"],
+                            "description": "Include only when the user says today or tomorrow.",
+                        },
+                    },
+                    "required": ["hour"],
+                },
+            }
+        )
+
     system_facts = f"{NEEDLE_SYSTEM_BASE} temperature_unit: {temp_unit}"
     payload_str = json.dumps({"tools": tools, "system": system_facts}, sort_keys=True)
     fingerprint = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
@@ -512,6 +569,7 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
         fingerprint=fingerprint,
         temp_unit=temp_unit,
         default_thermostat=default_thermostat,
+        alarm_backend=alarm_backend,
     )
 
 
@@ -780,6 +838,66 @@ def validate_calls(
                     arguments=args,
                     target=target,
                     kind="state_query",
+                )
+            )
+
+        elif name == "set_alarm":
+            if toolset.alarm_backend is None:
+                return [], "alarm_backend_unavailable"
+            raw_hour = args.get("hour")
+            raw_minute = args.get("minute", 0)
+            meridiem = args.get("meridiem")
+            day = args.get("day")
+
+            if not isinstance(raw_hour, (int, float)) or not (0 <= int(raw_hour) <= 23):
+                return [], f"invalid_alarm_hour:{raw_hour}"
+            if not isinstance(raw_minute, (int, float)) or not (0 <= int(raw_minute) <= 59):
+                return [], f"invalid_alarm_minute:{raw_minute}"
+            if meridiem is not None and meridiem not in ("am", "pm"):
+                return [], f"invalid_alarm_meridiem:{meridiem}"
+            if day is not None and day not in ("today", "tomorrow"):
+                return [], f"invalid_alarm_day:{day}"
+
+            hour = int(raw_hour)
+            minute = int(raw_minute)
+            if meridiem == "pm" and 1 <= hour <= 11:
+                hour += 12
+            elif meridiem == "am" and hour == 12:
+                hour = 0
+
+            now = dt_util.now()
+            target_dt: datetime = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if day == "tomorrow":
+                target_dt = target_dt + timedelta(days=1)
+            elif target_dt <= now:
+                # If requested time already passed today, roll to tomorrow unless user explicitly said today
+                if day == "today":
+                    return [], "alarm_time_in_past"
+                target_dt = target_dt + timedelta(days=1)
+
+            formatted_dt = target_dt.strftime("%Y-%m-%d %H:%M:%S")
+            day_label = "today" if target_dt.date() == now.date() else "tomorrow"
+            hour_12 = target_dt.hour % 12 or 12
+            ampm = "AM" if target_dt.hour < 12 else "PM"
+            spoken_time = f"{hour_12}:{target_dt.minute:02d} {ampm}"
+
+            if toolset.alarm_backend == "script.set_wake_up_alarm":
+                svc_call = ("script", "set_wake_up_alarm", {"alarm_datetime": formatted_dt})
+            else:
+                svc_call = (
+                    "wake_up_alarm",
+                    "add_alarm",
+                    {"datetime": formatted_dt, "name": "Voice alarm"},
+                )
+
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments=args,
+                    target=None,
+                    kind="service",
+                    service_calls=(svc_call,),
+                    summary_text=f"Alarm set for {spoken_time} {day_label}",
                 )
             )
 

@@ -289,6 +289,8 @@ async def test_stage3_delegates_to_existing_ha_conversation_agent_and_tracks_fol
     assert converse_calls[0]["agent_id"] == "conversation.models_qwen3_5_4b_q4_k_m_gguf"
     assert converse_calls[0]["satellite_id"] == "assist_satellite.aiden_bedroom"
     assert converse_calls[0]["device_id"] == "dev_bedroom"
+    assert "Current local date and time:" in (converse_calls[0]["extra_system_prompt"] or "")
+    assert "1 to 2 short plain spoken sentences" in (converse_calls[0]["extra_system_prompt"] or "")
     assert llama.call_count == 0
     assert sample_hass.fired_events[-1][1]["route"] == "fallback_agent"
 

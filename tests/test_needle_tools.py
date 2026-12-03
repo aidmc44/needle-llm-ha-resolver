@@ -162,3 +162,52 @@ def test_parameterized_scripts_excluded_from_needle() -> None:
     assert "Goodnight" in scene_targets
     assert "Set wake-up alarm" not in scene_targets
 
+
+@pytest.mark.asyncio
+async def test_set_alarm_tool_resolves_local_date_and_calls_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from homeassistant.core import State
+    from homeassistant.util import dt as dt_util
+
+    # Fixed local time: 2026-12-03 01:30
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 12, 3, 1, 30, 0, tzinfo=UTC))
+
+    hass = FakeHass(
+        states=[
+            State(
+                "script.set_wake_up_alarm",
+                "off",
+                {"friendly_name": "Set wake-up alarm", "fields": {"alarm_datetime": {}}},
+            ),
+        ],
+        exposed={"script.set_wake_up_alarm"},
+    )
+    toolset = build_needle_toolset(hass)
+    assert any(t["name"] == "set_alarm" for t in toolset.tools)
+
+    # 7am at 1:30 AM -> today 2026-12-03 07:00:00
+    actions, err = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 7, "meridiem": "am"}}],
+        toolset,
+    )
+    assert err is None
+    reply = await async_execute_actions(hass, actions)
+    assert reply == "Alarm set for 7:00 AM today."
+    call = hass.services.async_call.await_args
+    assert call.args[0] == "script"
+    assert call.args[1] == "set_wake_up_alarm"
+    assert call.args[2] == {"alarm_datetime": "2026-12-03 07:00:00"}
+
+    # 1am at 1:30 AM (no day specified) -> rolls automatically to tomorrow 2026-12-04 01:00:00
+    actions2, err2 = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 1, "meridiem": "am"}}],
+        toolset,
+    )
+    assert err2 is None
+    assert actions2[0].service_calls[0][2] == {"alarm_datetime": "2026-12-04 01:00:00"}
+    assert "tomorrow" in actions2[0].summary_text
+
+
