@@ -117,12 +117,17 @@ def _convert_chat_log_to_messages(
                 msg["content"] = ""
             messages.append(msg)
         elif isinstance(item, conversation.ToolResultContent):
+            raw_result = getattr(item, "result", None)
+            if raw_result is None and hasattr(item, "tool_result"):
+                raw_result = item.tool_result
+            if hasattr(raw_result, "data"):
+                raw_result = raw_result.data
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": item.tool_call_id,
                     "name": item.tool_name,
-                    "content": json.dumps(item.tool_result, default=str),
+                    "content": json.dumps(raw_result, default=str),
                 }
             )
     return messages
@@ -515,7 +520,8 @@ class LlamaCppClient:
         final_delta: conversation.AssistantContentDeltaDict = {}
         if not sent_role:
             final_delta["role"] = "assistant"
-        if vis_tail:
+            final_delta["content"] = vis_tail
+        elif vis_tail:
             final_delta["content"] = vis_tail
         if think_tail:
             final_delta["thinking_content"] = think_tail

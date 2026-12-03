@@ -53,6 +53,10 @@ NEEDLE_SYSTEM_BASE = (
     "Unsupported, ambiguous, general knowledge, chat, and negated requests return no call."
 )
 
+# Keep Needle 3's byte-level grammar compact so CPU decoding stays fast & confident
+MAX_DEVICE_TARGETS = 20
+MAX_STATE_TARGETS = 20
+
 
 @dataclass(frozen=True)
 class TargetRef:
@@ -265,6 +269,13 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
     # 2. General devices (switches, fans, locks, input_boolean, media_player)
     if devices:
         dev_targets = _register_targets(devices, include_areas=True)
+        if len(dev_targets) > MAX_DEVICE_TARGETS:
+            # Prefer areas first, then shortest/cleanest primary names
+            sorted_dev = sorted(
+                dev_targets.items(),
+                key=lambda kv: (kv[1].area_id is None, len(kv[0]), kv[0].lower()),
+            )[:MAX_DEVICE_TARGETS]
+            dev_targets = dict(sorted_dev)
         target_map["control_device"] = dev_targets
         exposed_dev_domains = {s.domain for s, _, _ in devices}
         actions: list[str] = []
@@ -419,6 +430,19 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
     # 6. State Queries
     if queryable:
         query_targets = _register_targets(queryable, include_areas=True)
+        if len(query_targets) > MAX_STATE_TARGETS:
+            # Prefer areas, thermostats, locks, covers, lights, and concise names
+            priority_domains = {CLIMATE_DOMAIN, "lock", COVER_DOMAIN, LIGHT_DOMAIN}
+            sorted_q = sorted(
+                query_targets.items(),
+                key=lambda kv: (
+                    kv[1].area_id is None,
+                    not bool(set(kv[1].domains) & priority_domains),
+                    len(kv[0]),
+                    kv[0].lower(),
+                ),
+            )[:MAX_STATE_TARGETS]
+            query_targets = dict(sorted_q)
         target_map["get_device_state"] = query_targets
         tools.append(
             {
