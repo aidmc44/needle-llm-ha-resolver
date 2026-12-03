@@ -216,3 +216,52 @@ async def test_http_backend_handles_success_and_fails_open(sample_hass: FakeHass
     assert err_res.handled is False
     assert err_res.escalation_reason is not None
     assert "needle_http_error" in err_res.escalation_reason
+
+
+@pytest.mark.asyncio
+async def test_background_refresh_warms_once_and_rebuilds_only_on_change(
+    sample_hass: FakeHass, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from homeassistant.config_entries import ConfigEntry
+
+    from custom_components.needle_llm_agent import NeedleRuntimeData, async_refresh_toolset
+    from custom_components.needle_llm_agent.const import CONF_NEEDLE_ENABLED
+
+    created: list[Any] = []
+
+    class FakeCactus:
+        def __init__(self, **kwargs: Any) -> None:
+            self.closed = False
+            created.append(self)
+
+        def complete(self, text: str, max_new_tokens: int = 256) -> dict[str, Any]:
+            return {"success": True, "type": "call", "function_calls": [], "confidence": 0.9}
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_mod = types.ModuleType("cactus")
+    fake_mod.Cactus = FakeCactus  # type: ignore[attr-defined]
+    fake_mod.set_threads = MagicMock()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cactus", fake_mod)
+
+    backend = LocalNeedleBackend(sample_hass, cache_dir=str(tmp_path), threads=0)
+    entry = ConfigEntry(options={CONF_NEEDLE_ENABLED: True})
+    entry.runtime_data = NeedleRuntimeData(needle_backend=backend)
+
+    # First background refresh builds and caches the toolset + agent
+    assert await async_refresh_toolset(sample_hass, entry) is True
+    assert len(created) == 1
+    assert entry.runtime_data.cached_toolset is not None
+
+    # Second refresh with no entity changes is a fast no-op
+    assert await async_refresh_toolset(sample_hass, entry) is False
+    assert len(created) == 1
+
+    # Exposing a new entity triggers a single background rebuild
+    sample_hass._exposed_entities.add("light.secret_closet")
+    assert await async_refresh_toolset(sample_hass, entry) is True
+    assert len(created) == 2
+    assert created[0].closed is True
+
+    await backend.async_close()

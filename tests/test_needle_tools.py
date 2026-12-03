@@ -232,3 +232,20 @@ async def test_set_alarm_tool_resolves_local_date_and_calls_script(
     assert "tomorrow" in actions2[0].summary_text
 
 
+def test_transient_unavailable_state_does_not_bust_toolset_fingerprint() -> None:
+    from homeassistant.core import State
+
+    hass_online = FakeHass(
+        states=[State("light.kitchen_main", "on", {"friendly_name": "Kitchen Ceiling"})],
+        exposed={"light.kitchen_main"},
+    )
+    hass_offline = FakeHass(
+        states=[State("light.kitchen_main", "unavailable", {"friendly_name": "Kitchen Ceiling"})],
+        exposed={"light.kitchen_main"},
+    )
+    ts_online = build_needle_toolset(hass_online)
+    ts_offline = build_needle_toolset(hass_offline)
+    assert ts_online.fingerprint == ts_offline.fingerprint
+    assert "Kitchen Ceiling" in ts_offline.target_map["control_lights"]
+
+

@@ -46,6 +46,9 @@ class NeedleBackend(Protocol):
     ) -> NeedleRouteResult:
         """Attempt to route a user utterance to compact HA tools."""
 
+    async def async_warmup(self, toolset: NeedleToolset) -> bool:
+        """Pre-warm or refresh the backend for the given toolset if its fingerprint changed."""
+
     async def async_close(self) -> None:
         """Release any cached resources."""
 
@@ -256,6 +259,30 @@ class LocalNeedleBackend:
             latency_ms=elapsed_ms,
         )
 
+    async def async_warmup(self, toolset: NeedleToolset) -> bool:
+        """Ensure the local Needle 3 agent is built for toolset off the voice request path."""
+        if not toolset.tools:
+            return False
+
+        async with self._lock:
+            if self._agent is not None and self._agent_fingerprint == toolset.fingerprint:
+                return False
+
+            start = time.perf_counter()
+            try:
+                await self._hass.async_add_executor_job(self._ensure_agent_sync, toolset)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Background Needle 3 warmup failed (%s)", err)
+                return False
+
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            _LOGGER.info(
+                "Local Cactus Needle 3 cache warmed (%d tools, %.0f ms)",
+                len(toolset.tools),
+                elapsed_ms,
+            )
+            return True
+
     async def async_close(self) -> None:
         async with self._lock:
             if self._agent is not None:
@@ -350,6 +377,10 @@ class HttpNeedleBackend:
             strict_grounding=strict_grounding,
             latency_ms=elapsed_ms,
         )
+
+    async def async_warmup(self, toolset: NeedleToolset) -> bool:
+        """External HTTP sidecar manages its own warm cache on demand."""
+        return False
 
     async def async_close(self) -> None:
         """Nothing to tear down; HA owns the shared aiohttp session."""

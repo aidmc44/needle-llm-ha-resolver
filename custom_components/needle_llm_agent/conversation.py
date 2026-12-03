@@ -167,7 +167,10 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
             if skip_followup and self._is_multi_turn_followup(user_input, chat_log):
                 escalation_reason = "multi_turn_followup"
             else:
-                toolset = build_needle_toolset(self.hass)
+                toolset = runtime.cached_toolset
+                if toolset is None:
+                    toolset = build_needle_toolset(self.hass)
+                    runtime.cached_toolset = toolset
                 needle_res = await runtime.needle_backend.async_route(
                     clean_text,
                     toolset,

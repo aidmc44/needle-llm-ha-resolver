@@ -71,9 +71,10 @@ DEFAULT_PROMPT = (
     "or inspect home state. Do not invent entity states or actions you did not take."
 )
 
-# Safety limits
+# Safety limits & background cache refresh
 MAX_TOOL_ITERATIONS = 10
 NEEDLE_MAX_NEW_TOKENS = 256
+NEEDLE_REFRESH_INTERVAL_SECONDS = 300  # Check for toolset changes every 5 minutes
 
 # Domains exposed to Needle's compact tool surface
 LIGHT_DOMAIN = "light"

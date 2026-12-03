@@ -44,6 +44,7 @@ def _install_ha_stubs() -> None:
     ha_dr = _mod("homeassistant.helpers.device_registry")
     ha_er = _mod("homeassistant.helpers.entity_registry")
     ha_ep = _mod("homeassistant.helpers.entity_platform")
+    ha_ev = _mod("homeassistant.helpers.event")
     ha_aio = _mod("homeassistant.helpers.aiohttp_client")
     ha_llm = _mod("homeassistant.helpers.llm")
     ha_intent = _mod("homeassistant.helpers.intent")
@@ -71,6 +72,7 @@ def _install_ha_stubs() -> None:
     ha_helpers.device_registry = ha_dr  # type: ignore[attr-defined]
     ha_helpers.entity_registry = ha_er  # type: ignore[attr-defined]
     ha_helpers.entity_platform = ha_ep  # type: ignore[attr-defined]
+    ha_helpers.event = ha_ev  # type: ignore[attr-defined]
     ha_helpers.aiohttp_client = ha_aio  # type: ignore[attr-defined]
     ha_helpers.llm = ha_llm  # type: ignore[attr-defined]
     ha_helpers.intent = ha_intent  # type: ignore[attr-defined]
@@ -81,6 +83,7 @@ def _install_ha_stubs() -> None:
         CONVERSATION = "conversation"
 
     ha_const.Platform = Platform  # type: ignore[attr-defined]
+    ha_const.EVENT_HOMEASSISTANT_STARTED = "homeassistant_started"  # type: ignore[attr-defined]
 
     # homeassistant.exceptions
     class HomeAssistantError(Exception):
@@ -109,7 +112,11 @@ def _install_ha_stubs() -> None:
     def callback(fn):
         return fn
 
+    class Event:
+        pass
+
     ha_core.Context = Context  # type: ignore[attr-defined]
+    ha_core.Event = Event  # type: ignore[attr-defined]
     ha_core.State = State  # type: ignore[attr-defined]
     ha_core.HomeAssistant = HomeAssistant  # type: ignore[attr-defined]
     ha_core.callback = callback  # type: ignore[attr-defined]
@@ -400,9 +407,10 @@ def _install_ha_stubs() -> None:
     ha_dr.async_get = lambda hass: hass._device_registry  # type: ignore[attr-defined]
     ha_ar.async_get = lambda hass: hass._area_registry  # type: ignore[attr-defined]
 
-    # aiohttp_client & entity_platform & selector stubs
+    # aiohttp_client & entity_platform & event & selector stubs
     ha_aio.async_get_clientsession = lambda hass: hass._http_session  # type: ignore[attr-defined]
     ha_ep.AddEntitiesCallback = Any  # type: ignore[attr-defined]
+    ha_ev.async_track_time_interval = lambda hass, action, interval: (lambda: None)  # type: ignore[attr-defined]
 
     for sel_name in (
         "BooleanSelector",
