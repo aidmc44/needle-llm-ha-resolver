@@ -105,7 +105,19 @@ def evaluate_needle_result(
                 escalation_reason="needle_negation",
                 latency_ms=latency_ms,
             )
-        ungrounded = validation.get("ungrounded") or []
+        # Allow default minute=0 on set_alarm even if user said "7am" without ":00"
+        raw_ungrounded = list(validation.get("ungrounded") or [])
+        ungrounded = [
+            field
+            for field in raw_ungrounded
+            if not (
+                field == "set_alarm.minute"
+                and all(
+                    c.get("name") == "set_alarm" and int(c.get("arguments", {}).get("minute", 0)) == 0
+                    for c in calls
+                )
+            )
+        ]
         if ungrounded:
             return NeedleRouteResult(
                 handled=False,
@@ -118,7 +130,12 @@ def evaluate_needle_result(
                 latency_ms=latency_ms,
             )
 
-    if confidence is not None and confidence < confidence_threshold:
+    # Triggered set_alarm calls are strictly regex-gated + hour-validated, so allow a lower floor
+    effective_threshold = confidence_threshold
+    if len(calls) == 1 and calls[0].get("name") == "set_alarm":
+        effective_threshold = min(confidence_threshold, 0.30)
+
+    if confidence is not None and confidence < effective_threshold:
         return NeedleRouteResult(
             handled=False,
             function_calls=calls,
@@ -127,7 +144,7 @@ def evaluate_needle_result(
             reasoning=reasoning,
             validation=validation,
             escalation_reason=(
-                f"needle_low_confidence:{confidence:.2f}<{confidence_threshold:.2f}"
+                f"needle_low_confidence:{confidence:.2f}<{effective_threshold:.2f}"
             ),
             latency_ms=latency_ms,
         )

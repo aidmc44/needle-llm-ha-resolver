@@ -180,7 +180,7 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
 
                 if needle_res.handled:
                     actions, validation_err = validate_calls(
-                        needle_res.function_calls, toolset
+                        needle_res.function_calls, toolset, user_text=clean_text
                     )
                     if validation_err is None:
                         try:

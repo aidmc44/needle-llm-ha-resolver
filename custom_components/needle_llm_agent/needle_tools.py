@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -525,8 +526,13 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
                 "name": "set_alarm",
                 "description": (
                     "Set a wake-up alarm for a stated clock time (hour and optional minute/am/pm). "
+                    "Omit minute unless a non-zero minute is explicitly stated. "
                     "Never use this for lights, timers, or other devices."
                 ),
+                "triggers": [
+                    r"\b(set|add|create|schedule)\b.*\balarm\b",
+                    r"\bwake me up\b",
+                ],
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -592,6 +598,7 @@ def _resolve_target(
 def validate_calls(
     function_calls: list[dict[str, Any]],
     toolset: NeedleToolset,
+    user_text: str = "",
 ) -> tuple[list[ResolvedAction], str | None]:
     """Validate every Needle function call strictly before executing anything.
 
@@ -860,6 +867,19 @@ def validate_calls(
 
             hour = int(raw_hour)
             minute = int(raw_minute)
+            # Infer am/pm from single-token forms like "7am", "7:30pm", "7 a.m." when omitted
+            if meridiem is None and user_text:
+                lowered_text = user_text.lower()
+                if re.search(r"\b\d{1,2}(?::\d{2})?\s*p\.?m\.?\b", lowered_text):
+                    meridiem = "pm"
+                elif re.search(r"\b\d{1,2}(?::\d{2})?\s*a\.?m\.?\b", lowered_text):
+                    meridiem = "am"
+            if day is None and user_text:
+                lowered_text = user_text.lower()
+                if re.search(r"\btomorrow\b", lowered_text):
+                    day = "tomorrow"
+                elif re.search(r"\btoday\b", lowered_text):
+                    day = "today"
             if meridiem == "pm" and 1 <= hour <= 11:
                 hour += 12
             elif meridiem == "am" and hour == 12:
