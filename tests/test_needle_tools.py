@@ -190,24 +190,45 @@ async def test_set_alarm_tool_resolves_local_date_and_calls_script(
 
     # 7am at 1:30 AM -> today 2026-12-03 07:00:00
     actions, err = validate_calls(
-        [{"name": "set_alarm", "arguments": {"hour": 7, "meridiem": "am"}}],
+        [{"name": "set_alarm", "arguments": {"hour": 7}}],
         toolset,
+        user_text="set an alarm for 7am",
     )
     assert err is None
     reply = await async_execute_actions(hass, actions)
     assert reply == "Alarm set for 7:00 AM today."
     call = hass.services.async_call.await_args
-    assert call.args[0] == "script"
-    assert call.args[1] == "set_wake_up_alarm"
-    assert call.args[2] == {"alarm_datetime": "2026-12-03 07:00:00"}
+    assert call.args[0] == "wake_up_alarm"
+    assert call.args[1] == "add_alarm"
+    assert call.args[2] == {"datetime": "2026-12-03 07:00:00"}
+
+    # 6:30 pm converted by Needle to 24h hour=18, minute=30 -> grounded against "6:30 pm"!
+    actions_pm, err_pm = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 18, "minute": 30}}],
+        toolset,
+        user_text="set an alarm for 6:30 pm",
+    )
+    assert err_pm is None
+    assert actions_pm[0].service_calls[0][2] == {"datetime": "2026-12-03 18:30:00"}
+    assert actions_pm[0].summary_text == "Alarm set for 6:30 PM today"
+
+    # Hallucinated hour not in user_text -> rejected!
+    bad_actions, bad_err = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 7}}],
+        toolset,
+        user_text="set an alarm",
+    )
+    assert bad_actions == []
+    assert bad_err is not None and "ungrounded_alarm_hour" in bad_err
 
     # 1am at 1:30 AM (no day specified) -> rolls automatically to tomorrow 2026-12-04 01:00:00
     actions2, err2 = validate_calls(
         [{"name": "set_alarm", "arguments": {"hour": 1, "meridiem": "am"}}],
         toolset,
+        user_text="set an alarm for 1am",
     )
     assert err2 is None
-    assert actions2[0].service_calls[0][2] == {"alarm_datetime": "2026-12-04 01:00:00"}
+    assert actions2[0].service_calls[0][2] == {"datetime": "2026-12-04 01:00:00"}
     assert "tomorrow" in actions2[0].summary_text
 
 

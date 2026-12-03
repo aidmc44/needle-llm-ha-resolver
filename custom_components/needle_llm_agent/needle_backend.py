@@ -105,18 +105,14 @@ def evaluate_needle_result(
                 escalation_reason="needle_negation",
                 latency_ms=latency_ms,
             )
-        # Allow default minute=0 on set_alarm even if user said "7am" without ":00"
+        # For set_alarm, validate_calls() performs 12h/24h hour & minute grounding directly
+        # (Cactus's literal-digit grounder flags "6:30 pm" -> hour=18 and default minute=0).
         raw_ungrounded = list(validation.get("ungrounded") or [])
+        all_set_alarm = all(c.get("name") == "set_alarm" for c in calls)
         ungrounded = [
             field
             for field in raw_ungrounded
-            if not (
-                field == "set_alarm.minute"
-                and all(
-                    c.get("name") == "set_alarm" and int(c.get("arguments", {}).get("minute", 0)) == 0
-                    for c in calls
-                )
-            )
+            if not (all_set_alarm and field in ("set_alarm.hour", "set_alarm.minute"))
         ]
         if ungrounded:
             return NeedleRouteResult(

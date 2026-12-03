@@ -184,14 +184,14 @@ def _register_targets(
 
 
 def _detect_alarm_backend(hass: HomeAssistant) -> str | None:
-    """Detect whether Home Assistant has a wake-up alarm script or wake_up_alarm integration."""
-    if hass.states.get("script.set_wake_up_alarm") is not None:
-        return "script.set_wake_up_alarm"
+    """Detect whether Home Assistant has the wake_up_alarm integration available."""
     services_obj = getattr(hass, "services", None)
     has_service = getattr(services_obj, "has_service", None)
     if callable(has_service) and has_service("wake_up_alarm", "add_alarm"):
         return "wake_up_alarm.add_alarm"
     if hass.states.get("sensor.next_alarm") is not None:
+        return "wake_up_alarm.add_alarm"
+    if hass.states.get("script.set_wake_up_alarm") is not None:
         return "wake_up_alarm.add_alarm"
     return None
 
@@ -867,6 +867,15 @@ def validate_calls(
 
             hour = int(raw_hour)
             minute = int(raw_minute)
+            # Verify the alarm hour is actually grounded in the user's utterance (12h or 24h)
+            if user_text:
+                hour_12_check = hour % 12 or 12
+                candidates = {str(hour), f"{hour:02d}", str(hour_12_check)}
+                if not any(re.search(rf"\b{re.escape(c)}(?::\d{{2}})?(?:\s*[ap]\.?m\.?)?\b", user_text.lower()) for c in candidates):
+                    return [], f"ungrounded_alarm_hour:{hour}"
+                if minute != 0 and not re.search(rf"\b0?{minute}\b", user_text):
+                    return [], f"ungrounded_alarm_minute:{minute}"
+
             # Infer am/pm from single-token forms like "7am", "7:30pm", "7 a.m." when omitted
             if meridiem is None and user_text:
                 lowered_text = user_text.lower()
@@ -901,14 +910,11 @@ def validate_calls(
             ampm = "AM" if target_dt.hour < 12 else "PM"
             spoken_time = f"{hour_12}:{target_dt.minute:02d} {ampm}"
 
-            if toolset.alarm_backend == "script.set_wake_up_alarm":
-                svc_call = ("script", "set_wake_up_alarm", {"alarm_datetime": formatted_dt})
-            else:
-                svc_call = (
-                    "wake_up_alarm",
-                    "add_alarm",
-                    {"datetime": formatted_dt, "name": "Voice alarm"},
-                )
+            svc_call = (
+                "wake_up_alarm",
+                "add_alarm",
+                {"datetime": formatted_dt},
+            )
 
             resolved.append(
                 ResolvedAction(
