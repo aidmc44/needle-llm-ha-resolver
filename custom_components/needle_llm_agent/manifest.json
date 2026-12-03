@@ -1,0 +1,16 @@
+{
+  "domain": "needle_llm_agent",
+  "name": "Needle LLM Agent",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["conversation"],
+  "documentation": "https://github.com/your-username/needle-llm-ha-agent",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/your-username/needle-llm-ha-agent/issues",
+  "requirements": [
+    "cactus-compute>=4.3.1",
+    "voluptuous-openapi>=0.1.0"
+  ],
+  "version": "0.1.0"
+}

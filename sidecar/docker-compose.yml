@@ -1,0 +1,19 @@
+services:
+  needle-sidecar:
+    build: .
+    container_name: needle-sidecar
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      - XDG_CACHE_HOME=/cache
+      - CACTUS_TELEMETRY=0
+      - NEEDLE_THREADS=0
+      # Optional: mount and point to a custom fine-tuned .cact file
+      # - NEEDLE_WEIGHTS_PATH=/models/custom.cact
+    volumes:
+      # On TrueNAS SCALE, bind this to a persistent dataset path (e.g. /mnt/tank/apps/needle/cache)
+      - needle-cache:/cache
+
+volumes:
+  needle-cache:

@@ -1,0 +1,74 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Needle LLM Agent",
+        "description": "Configure your llama.cpp OpenAI-compatible server and choose how Cactus Needle 3 runs (in-process inside Home Assistant by default, or via an external HTTP sidecar container).",
+        "data": {
+          "llama_base_url": "llama.cpp Base URL (OpenAI API)",
+          "llama_api_key": "llama.cpp API Key (optional)",
+          "llama_model": "Model Name (optional — leave blank to auto-detect)",
+          "needle_mode": "Needle 3 Execution Mode",
+          "needle_url": "External Needle Sidecar URL (only for HTTP mode)"
+        },
+        "data_description": {
+          "llama_base_url": "Example: http://192.168.1.50:8080/v1 (your TrueNAS SCALE llama.cpp container)",
+          "needle_mode": "Local runs Needle 3 directly inside Home Assistant (~35 MB weights cached in /config/.storage). HTTP calls an external Needle sidecar container.",
+          "needle_url": "Example: http://192.168.1.50:8090"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect_llama": "Could not connect to the llama.cpp server. Verify the URL, port, and that llama-server is running.",
+      "invalid_auth_llama": "Authentication failed with the llama.cpp server. Check the API key.",
+      "cannot_connect_needle": "Could not connect to the external Needle HTTP sidecar (/health check failed).",
+      "needle_url_required": "Enter the external Needle sidecar URL when HTTP mode is selected.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This Needle LLM Agent entry is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Needle LLM Agent Options",
+        "description": "Tune Needle 3 routing thresholds and llama.cpp fallback settings.",
+        "data": {
+          "needle_enabled": "Enable Needle 3 local router stage",
+          "needle_mode": "Needle 3 Execution Mode",
+          "needle_url": "External Needle Sidecar URL",
+          "confidence_threshold": "Needle Confidence Threshold",
+          "strict_grounding": "Require strict grounding (escalate ungrounded/negated calls)",
+          "skip_needle_on_followup": "Skip Needle on multi-turn LLM follow-ups",
+          "needle_weights_path": "Custom Needle .cact weights path (optional)",
+          "needle_threads": "Needle CPU threads (0 = auto)",
+          "needle_http_timeout": "External Needle timeout (seconds)",
+          "llama_base_url": "llama.cpp Base URL",
+          "llama_api_key": "llama.cpp API Key (optional)",
+          "llama_model": "llama.cpp Model Name (optional)",
+          "llm_hass_api": "Allow llama.cpp to control Home Assistant",
+          "prompt": "llama.cpp System Prompt",
+          "temperature": "llama.cpp Temperature",
+          "max_tokens": "llama.cpp Max Response Tokens",
+          "llama_timeout": "llama.cpp Request Timeout (seconds)",
+          "streaming": "Stream responses from llama.cpp",
+          "strip_think_tags": "Strip <think>...</think> reasoning blocks before speaking"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect_llama": "Could not connect to the llama.cpp server.",
+      "cannot_connect_needle": "Could not connect to the external Needle HTTP sidecar.",
+      "needle_url_required": "External Needle sidecar URL is required in HTTP mode."
+    }
+  },
+  "selector": {
+    "needle_mode": {
+      "options": {
+        "local": "Local (in-process inside Home Assistant)",
+        "http": "External HTTP Sidecar Container"
+      }
+    }
+  }
+}

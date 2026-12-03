@@ -1,0 +1,143 @@
+"""Tests for dynamic Needle 3 toolset generation, validation, and execution."""
+
+from __future__ import annotations
+
+import pytest
+
+from custom_components.needle_llm_agent.needle_tools import (
+    async_execute_actions,
+    build_needle_toolset,
+    validate_calls,
+)
+from tests.conftest import FakeHass
+
+
+def test_toolset_excludes_unexposed_entities(sample_hass: FakeHass) -> None:
+    toolset = build_needle_toolset(sample_hass)
+    tool_names = {t["name"] for t in toolset.tools}
+
+    assert tool_names == {
+        "control_lights",
+        "control_device",
+        "set_thermostat",
+        "control_covers",
+        "activate_scene_or_script",
+        "get_device_state",
+    }
+
+    light_enum = toolset.target_map["control_lights"].keys()
+    assert "Kitchen" in light_enum
+    assert "Kitchen Ceiling" in light_enum
+    assert "Living Room" in light_enum
+    assert "Secret Closet Light" not in light_enum
+
+
+def test_toolset_prunes_missing_domains_and_uses_celsius() -> None:
+    from homeassistant.core import State
+
+    hass = FakeHass(
+        states=[
+            State("climate.office", "heat", {"friendly_name": "Office Thermostat"}),
+        ],
+        exposed={"climate.office"},
+        temp_unit="°C",
+    )
+    toolset = build_needle_toolset(hass)
+    names = [t["name"] for t in toolset.tools]
+    assert names == ["set_thermostat", "get_device_state"]
+
+    thermo = toolset.tools[0]
+    temp_prop = thermo["parameters"]["properties"]["temperature"]
+    assert temp_prop["minimum"] == 10
+    assert temp_prop["maximum"] == 32
+    # Single exposed thermostat makes `target` optional
+    assert thermo["parameters"]["required"] == ["temperature"]
+    assert toolset.default_thermostat is not None
+
+
+def test_validate_and_execute_light_and_thermostat_parallel(sample_hass: FakeHass) -> None:
+    toolset = build_needle_toolset(sample_hass)
+    calls = [
+        {
+            "name": "control_lights",
+            "arguments": {
+                "target": "Living Room",
+                "action": "dim",
+                "brightness_percent": 35,
+                "color": "warm white",
+            },
+        },
+        {
+            "name": "set_thermostat",
+            "arguments": {"temperature": 70, "mode": "heat"},
+        },
+    ]
+
+    actions, err = validate_calls(calls, toolset)
+    assert err is None
+    assert len(actions) == 2
+
+    # Execute against fake HA
+    import asyncio
+
+    reply = asyncio.run(async_execute_actions(sample_hass, actions))
+    assert "Dimmed Living Room to 35% in warm white" in reply
+    assert "Set Main Thermostat to 70°F (heat)" in reply
+
+    assert sample_hass.services.async_call.await_count == 2
+    first_call = sample_hass.services.async_call.await_args_list[0]
+    assert first_call.args[0] == "light"
+    assert first_call.args[1] == "turn_on"
+    assert first_call.args[2]["brightness_pct"] == 35
+    assert first_call.args[2]["color_temp_kelvin"] == 2700
+
+
+def test_validate_rejects_hallucinated_target_and_incompatible_domain(
+    sample_hass: FakeHass,
+) -> None:
+    toolset = build_needle_toolset(sample_hass)
+
+    # Hallucinated unexposed entity
+    actions, err = validate_calls(
+        [{"name": "control_lights", "arguments": {"target": "Secret Closet Light", "action": "on"}}],
+        toolset,
+    )
+    assert actions == []
+    assert err is not None and "invalid_light_call" in err
+
+    # Incompatible action: trying to "lock" a switch
+    actions, err = validate_calls(
+        [{"name": "control_device", "arguments": {"target": "Coffee Maker", "action": "lock"}}],
+        toolset,
+    )
+    assert actions == []
+    assert err is not None and "incompatible_device_action" in err
+
+    # Out-of-bounds temperature (Fahrenheit bounds are 50..90)
+    actions, err = validate_calls(
+        [{"name": "set_thermostat", "arguments": {"temperature": 120}}],
+        toolset,
+    )
+    assert actions == []
+    assert err is not None and "temperature_out_of_range" in err
+
+
+@pytest.mark.asyncio
+async def test_state_query_formatting_temperature_and_status(sample_hass: FakeHass) -> None:
+    toolset = build_needle_toolset(sample_hass)
+
+    actions, err = validate_calls(
+        [{"name": "get_device_state", "arguments": {"target": "Living Room", "aspect": "temperature"}}],
+        toolset,
+    )
+    assert err is None
+    reply = await async_execute_actions(sample_hass, actions)
+    assert "Living Room Temperature is 71°F" in reply
+
+    actions2, err2 = validate_calls(
+        [{"name": "get_device_state", "arguments": {"target": "Front Door"}}],
+        toolset,
+    )
+    assert err2 is None
+    reply2 = await async_execute_actions(sample_hass, actions2)
+    assert "Front Door is locked" in reply2

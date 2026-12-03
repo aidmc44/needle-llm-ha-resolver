@@ -1,0 +1,840 @@
+"""Dynamic compact toolset builder, validator, and executor for Cactus Needle 3."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+from homeassistant.components import conversation
+from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+from homeassistant.core import Context, HomeAssistant, State
+from homeassistant.helpers import (
+    area_registry as ar,
+)
+from homeassistant.helpers import (
+    device_registry as dr,
+)
+from homeassistant.helpers import (
+    entity_registry as er,
+)
+
+from .const import (
+    CLIMATE_DOMAIN,
+    COVER_DOMAIN,
+    DEVICE_CONTROL_DOMAINS,
+    LIGHT_DOMAIN,
+    SCENE_SCRIPT_DOMAINS,
+    STATE_QUERY_DOMAINS,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+# Standard spoken light color presets mapped to HA light.turn_on params
+COLOR_MAP: dict[str, dict[str, Any]] = {
+    "warm white": {"color_temp_kelvin": 2700},
+    "cool white": {"color_temp_kelvin": 5000},
+    "white": {"color_temp_kelvin": 4000},
+    "red": {"rgb_color": [255, 0, 0]},
+    "orange": {"rgb_color": [255, 140, 0]},
+    "yellow": {"rgb_color": [255, 220, 0]},
+    "green": {"rgb_color": [0, 255, 0]},
+    "cyan": {"rgb_color": [0, 255, 255]},
+    "blue": {"rgb_color": [0, 80, 255]},
+    "purple": {"rgb_color": [160, 32, 240]},
+    "pink": {"rgb_color": [255, 105, 180]},
+}
+
+NEEDLE_SYSTEM_BASE = (
+    "Map each explicit supported home action or device status question to one declared call; "
+    "never duplicate a call. Do not guess missing targets or values. "
+    "Unsupported, ambiguous, general knowledge, chat, and negated requests return no call."
+)
+
+
+@dataclass(frozen=True)
+class TargetRef:
+    """Concrete Home Assistant target resolved from a Needle enum label."""
+
+    label: str
+    entity_ids: tuple[str, ...]
+    domains: tuple[str, ...]
+    area_id: str | None = None
+
+
+@dataclass(frozen=True)
+class NeedleToolset:
+    """Compact JSON-schema toolset plus deterministic lookup tables."""
+
+    tools: list[dict[str, Any]]
+    target_map: dict[str, dict[str, TargetRef]]
+    system_facts: str
+    fingerprint: str
+    temp_unit: str
+    default_thermostat: TargetRef | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedAction:
+    """A validated Needle tool call ready to execute against Home Assistant."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+    target: TargetRef | None
+    kind: str  # "service" or "state_query"
+    service_calls: tuple[tuple[str, str, dict[str, Any]], ...] = field(default_factory=tuple)
+    summary_text: str = ""
+
+
+def _normalize_label(raw: str) -> str:
+    """Clean a friendly entity or area name into a concise Needle enum value."""
+    return " ".join(raw.strip().split())
+
+
+def _is_fahrenheit(hass: HomeAssistant) -> bool:
+    """Return True if Home Assistant is configured to use Fahrenheit."""
+    unit = getattr(hass.config.units, "temperature_unit", "°C")
+    return "F" in str(unit).upper()
+
+
+def _get_entity_area_name(
+    entity_id: str,
+    ent_reg: er.EntityRegistry,
+    dev_reg: dr.DeviceRegistry,
+    area_reg: ar.AreaRegistry,
+) -> tuple[str | None, str | None]:
+    """Return (area_id, area_name) for an entity, checking entity then device registry."""
+    ent_entry = ent_reg.async_get(entity_id)
+    area_id: str | None = None
+    if ent_entry is not None:
+        area_id = ent_entry.area_id
+        if area_id is None and ent_entry.device_id:
+            dev_entry = dev_reg.async_get(ent_entry.device_id)
+            if dev_entry is not None:
+                area_id = dev_entry.area_id
+    if area_id:
+        area = area_reg.async_get_area(area_id)
+        if area is not None and area.name:
+            return area_id, _normalize_label(area.name)
+    return None, None
+
+
+def _register_targets(
+    entities: list[tuple[State, str | None, str | None]],
+    *,
+    include_areas: bool = True,
+) -> dict[str, TargetRef]:
+    """Build a unique label -> TargetRef map for a set of exposed entities and their areas."""
+    by_label: dict[str, list[tuple[str, str]]] = {}
+    by_area: dict[str, tuple[str, list[tuple[str, str]]]] = {}
+
+    # Count raw names to disambiguate collisions cleanly
+    name_counts: dict[str, int] = {}
+    for state, _area_id, _area_name in entities:
+        name = _normalize_label(state.attributes.get("friendly_name") or state.entity_id)
+        key = name.lower()
+        name_counts[key] = name_counts.get(key, 0) + 1
+
+    for state, area_id, area_name in entities:
+        domain = state.domain
+        base_name = _normalize_label(state.attributes.get("friendly_name") or state.entity_id)
+        if name_counts[base_name.lower()] > 1 and area_name:
+            label = f"{area_name} {base_name}"
+        elif name_counts[base_name.lower()] > 1:
+            label = state.entity_id
+        else:
+            label = base_name
+
+        by_label.setdefault(label, []).append((state.entity_id, domain))
+        if include_areas and area_id and area_name:
+            if area_name not in by_area:
+                by_area[area_name] = (area_id, [])
+            by_area[area_name][1].append((state.entity_id, domain))
+
+    targets: dict[str, TargetRef] = {}
+    # Area targets first (if an area has multiple entities, or even 1, users often speak the room name)
+    for area_name, (area_id, items) in sorted(by_area.items(), key=lambda kv: kv[0].lower()):
+        eids = tuple(sorted({eid for eid, _ in items}))
+        doms = tuple(sorted({dom for _, dom in items}))
+        targets[area_name] = TargetRef(
+            label=area_name,
+            entity_ids=eids,
+            domains=doms,
+            area_id=area_id,
+        )
+
+    for label, items in sorted(by_label.items(), key=lambda kv: kv[0].lower()):
+        if label in targets:
+            continue
+        eids = tuple(sorted({eid for eid, _ in items}))
+        doms = tuple(sorted({dom for _, dom in items}))
+        targets[label] = TargetRef(label=label, entity_ids=eids, domains=doms)
+
+    return targets
+
+
+def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
+    """Build compact Needle 3 JSON-schema tools from Assist-exposed HA entities."""
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    area_reg = ar.async_get(hass)
+
+    lights: list[tuple[State, str | None, str | None]] = []
+    devices: list[tuple[State, str | None, str | None]] = []
+    climates: list[tuple[State, str | None, str | None]] = []
+    covers: list[tuple[State, str | None, str | None]] = []
+    scenes_scripts: list[tuple[State, str | None, str | None]] = []
+    queryable: list[tuple[State, str | None, str | None]] = []
+
+    for state in hass.states.async_all():
+        entity_id = state.entity_id
+        if not async_should_expose(hass, conversation.DOMAIN, entity_id):
+            continue
+
+        area_id, area_name = _get_entity_area_name(entity_id, ent_reg, dev_reg, area_reg)
+        item = (state, area_id, area_name)
+        domain = state.domain
+
+        if domain == LIGHT_DOMAIN:
+            lights.append(item)
+        elif domain in DEVICE_CONTROL_DOMAINS:
+            devices.append(item)
+        elif domain == CLIMATE_DOMAIN:
+            climates.append(item)
+        elif domain == COVER_DOMAIN:
+            covers.append(item)
+        elif domain in SCENE_SCRIPT_DOMAINS:
+            scenes_scripts.append(item)
+
+        if domain in STATE_QUERY_DOMAINS:
+            queryable.append(item)
+
+    tools: list[dict[str, Any]] = []
+    target_map: dict[str, dict[str, TargetRef]] = {}
+    use_f = _is_fahrenheit(hass)
+    temp_unit = "°F" if use_f else "°C"
+    min_temp, max_temp = (50, 90) if use_f else (10, 32)
+    default_thermostat: TargetRef | None = None
+
+    # 1. Lights
+    if lights:
+        light_targets = _register_targets(lights, include_areas=True)
+        target_map["control_lights"] = light_targets
+        tools.append(
+            {
+                "name": "control_lights",
+                "description": (
+                    "Turn lights on or off, dim to a brightness percentage, or set light color. "
+                    "A color request implies action on. Only use for lights."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "enum": list(light_targets.keys()),
+                            "description": "Exposed light or room name.",
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["on", "off", "dim"],
+                            "description": "Light action.",
+                        },
+                        "brightness_percent": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100,
+                            "description": "Brightness 0 to 100 when dimming or setting brightness.",
+                        },
+                        "color": {
+                            "type": "string",
+                            "enum": list(COLOR_MAP.keys()),
+                            "description": "Light color; include only when explicitly stated.",
+                        },
+                    },
+                    "required": ["target", "action"],
+                },
+            }
+        )
+
+    # 2. General devices (switches, fans, locks, input_boolean, media_player)
+    if devices:
+        dev_targets = _register_targets(devices, include_areas=True)
+        target_map["control_device"] = dev_targets
+        exposed_dev_domains = {s.domain for s, _, _ in devices}
+        actions: list[str] = []
+        if exposed_dev_domains & {"switch", "fan", "input_boolean", "media_player"}:
+            actions.extend(["on", "off"])
+        if "lock" in exposed_dev_domains:
+            actions.extend(["lock", "unlock"])
+        if "media_player" in exposed_dev_domains:
+            actions.extend(["play", "pause", "stop", "mute", "unmute"])
+
+        dev_props: dict[str, Any] = {
+            "target": {
+                "type": "string",
+                "enum": list(dev_targets.keys()),
+                "description": "Exposed device or room name.",
+            },
+            "action": {
+                "type": "string",
+                "enum": actions,
+                "description": "Action to perform on the device.",
+            },
+        }
+        if "fan" in exposed_dev_domains:
+            dev_props["speed_percent"] = {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "Fan speed percentage 0 to 100; include only when stated.",
+            }
+
+        tools.append(
+            {
+                "name": "control_device",
+                "description": (
+                    "Control switches, fans, locks, or media players. "
+                    "Never use for lights, thermostats, or blinds/covers."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": dev_props,
+                    "required": ["target", "action"],
+                },
+            }
+        )
+
+    # 3. Climate / Thermostat
+    if climates:
+        climate_targets = _register_targets(climates, include_areas=True)
+        target_map["set_thermostat"] = climate_targets
+        # If there is a single climate entity exposed, allow omitting target
+        unique_climate_eids = {s.entity_id for s, _, _ in climates}
+        if len(unique_climate_eids) == 1:
+            first_state = climates[0][0]
+            default_label = _normalize_label(
+                first_state.attributes.get("friendly_name") or first_state.entity_id
+            )
+            default_thermostat = TargetRef(
+                label=default_label,
+                entity_ids=(first_state.entity_id,),
+                domains=(CLIMATE_DOMAIN,),
+            )
+
+        climate_props: dict[str, Any] = {
+            "target": {
+                "type": "string",
+                "enum": list(climate_targets.keys()),
+                "description": "Thermostat or room name.",
+            },
+            "temperature": {
+                "type": "integer",
+                "minimum": min_temp,
+                "maximum": max_temp,
+                "description": f"Target temperature in {temp_unit} ({min_temp} to {max_temp}).",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["heat", "cool", "auto", "off"],
+                "description": "HVAC mode; include only when explicitly stated.",
+            },
+        }
+        climate_required = ["temperature"] if default_thermostat is not None else ["target", "temperature"]
+        tools.append(
+            {
+                "name": "set_thermostat",
+                "description": (
+                    f"Set thermostat target temperature in {temp_unit} and optionally HVAC mode. "
+                    "Never use for fans or lights."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": climate_props,
+                    "required": climate_required,
+                },
+            }
+        )
+
+    # 4. Covers / Blinds / Garage Doors
+    if covers:
+        cover_targets = _register_targets(covers, include_areas=True)
+        target_map["control_covers"] = cover_targets
+        tools.append(
+            {
+                "name": "control_covers",
+                "description": "Open, close, stop, or set position of blinds, shades, curtains, or garage doors.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "enum": list(cover_targets.keys()),
+                            "description": "Exposed cover or room name.",
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["open", "close", "stop"],
+                            "description": "Cover action.",
+                        },
+                        "position_percent": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100,
+                            "description": "Target open percentage 0 to 100; include only when stated.",
+                        },
+                    },
+                    "required": ["target", "action"],
+                },
+            }
+        )
+
+    # 5. Scenes & Scripts
+    if scenes_scripts:
+        scene_targets = _register_targets(scenes_scripts, include_areas=False)
+        target_map["activate_scene_or_script"] = scene_targets
+        tools.append(
+            {
+                "name": "activate_scene_or_script",
+                "description": "Activate a named Home Assistant scene or run a named script.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "enum": list(scene_targets.keys()),
+                            "description": "Exact scene or script name.",
+                        },
+                    },
+                    "required": ["name"],
+                },
+            }
+        )
+
+    # 6. State Queries
+    if queryable:
+        query_targets = _register_targets(queryable, include_areas=True)
+        target_map["get_device_state"] = query_targets
+        tools.append(
+            {
+                "name": "get_device_state",
+                "description": (
+                    "Check the current state, reading, or value of an exposed sensor, light, "
+                    "lock, cover, thermostat, switch, or room."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "enum": list(query_targets.keys()),
+                            "description": "Exposed device, sensor, or room to inspect.",
+                        },
+                        "aspect": {
+                            "type": "string",
+                            "enum": ["status", "temperature", "humidity", "brightness", "battery"],
+                            "description": "Specific reading requested; omit for general status.",
+                        },
+                    },
+                    "required": ["target"],
+                },
+            }
+        )
+
+    system_facts = f"{NEEDLE_SYSTEM_BASE} temperature_unit: {temp_unit}"
+    payload_str = json.dumps({"tools": tools, "system": system_facts}, sort_keys=True)
+    fingerprint = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
+
+    return NeedleToolset(
+        tools=tools,
+        target_map=target_map,
+        system_facts=system_facts,
+        fingerprint=fingerprint,
+        temp_unit=temp_unit,
+        default_thermostat=default_thermostat,
+    )
+
+
+def _resolve_target(
+    tool_name: str, raw_target: Any, toolset: NeedleToolset
+) -> TargetRef | None:
+    """Resolve a target label against the tool's strict target map."""
+    if not isinstance(raw_target, str):
+        return None
+    mapping = toolset.target_map.get(tool_name, {})
+    if raw_target in mapping:
+        return mapping[raw_target]
+    lowered = raw_target.strip().lower()
+    for key, ref in mapping.items():
+        if key.lower() == lowered:
+            return ref
+    return None
+
+
+def validate_calls(
+    function_calls: list[dict[str, Any]],
+    toolset: NeedleToolset,
+) -> tuple[list[ResolvedAction], str | None]:
+    """Validate every Needle function call strictly before executing anything.
+
+    Returns (resolved_actions, None) on success, or ([], reason) on any validation failure.
+    """
+    if not function_calls:
+        return [], "empty_calls"
+
+    resolved: list[ResolvedAction] = []
+    min_temp, max_temp = (50, 90) if "F" in toolset.temp_unit else (10, 32)
+
+    for call in function_calls:
+        name = call.get("name")
+        args = call.get("arguments")
+        if not isinstance(name, str) or not isinstance(args, dict):
+            return [], f"malformed_call:{name}"
+
+        if name == "control_lights":
+            target = _resolve_target(name, args.get("target"), toolset)
+            action = args.get("action")
+            if target is None or action not in ("on", "off", "dim"):
+                return [], f"invalid_light_call:{args}"
+
+            brightness = args.get("brightness_percent")
+            color = args.get("color")
+            if brightness is not None and (
+                not isinstance(brightness, (int, float)) or not (0 <= int(brightness) <= 100)
+            ):
+                return [], f"invalid_brightness:{brightness}"
+            if color is not None and color not in COLOR_MAP:
+                return [], f"invalid_color:{color}"
+
+            data: dict[str, Any] = {"entity_id": list(target.entity_ids)}
+            if action == "off":
+                svc = "turn_off"
+                summary = f"Turned off {target.label}"
+            else:
+                svc = "turn_on"
+                if brightness is not None:
+                    data["brightness_pct"] = int(brightness)
+                if color is not None:
+                    data.update(COLOR_MAP[color])
+                parts: list[str] = []
+                if action == "dim" and brightness is not None:
+                    parts.append(f"Dimmed {target.label} to {int(brightness)}%")
+                elif action == "dim":
+                    data["brightness_pct"] = 30
+                    parts.append(f"Dimmed {target.label}")
+                else:
+                    parts.append(f"Turned on {target.label}")
+                    if brightness is not None:
+                        parts.append(f"at {int(brightness)}%")
+                if color is not None:
+                    parts.append(f"in {color}")
+                summary = " ".join(parts)
+
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments=args,
+                    target=target,
+                    kind="service",
+                    service_calls=((LIGHT_DOMAIN, svc, data),),
+                    summary_text=summary,
+                )
+            )
+
+        elif name == "control_device":
+            target = _resolve_target(name, args.get("target"), toolset)
+            action = args.get("action")
+            speed = args.get("speed_percent")
+            if target is None or not isinstance(action, str):
+                return [], f"invalid_device_call:{args}"
+            if speed is not None and (not isinstance(speed, (int, float)) or not (0 <= int(speed) <= 100)):
+                return [], f"invalid_speed:{speed}"
+
+            svc_calls: list[tuple[str, str, dict[str, Any]]] = []
+            # Group target entities by domain and verify action compatibility
+            by_domain: dict[str, list[str]] = {}
+            for eid in target.entity_ids:
+                dom = eid.split(".", 1)[0]
+                by_domain.setdefault(dom, []).append(eid)
+
+            for dom, eids in by_domain.items():
+                if dom in ("switch", "input_boolean") and action in ("on", "off"):
+                    svc_calls.append((dom, f"turn_{action}", {"entity_id": eids}))
+                elif dom == "fan" and action in ("on", "off"):
+                    payload: dict[str, Any] = {"entity_id": eids}
+                    if action == "on" and speed is not None:
+                        payload["percentage"] = int(speed)
+                    svc_calls.append((dom, f"turn_{action}", payload))
+                elif dom == "lock" and action in ("lock", "unlock"):
+                    svc_calls.append((dom, action, {"entity_id": eids}))
+                elif dom == "media_player":
+                    mp_map = {
+                        "on": ("turn_on", {"entity_id": eids}),
+                        "off": ("turn_off", {"entity_id": eids}),
+                        "play": ("media_play", {"entity_id": eids}),
+                        "pause": ("media_pause", {"entity_id": eids}),
+                        "stop": ("media_stop", {"entity_id": eids}),
+                        "mute": ("volume_mute", {"entity_id": eids, "is_volume_muted": True}),
+                        "unmute": ("volume_mute", {"entity_id": eids, "is_volume_muted": False}),
+                    }
+                    if action in mp_map:
+                        svc, payload = mp_map[action]
+                        svc_calls.append((dom, svc, payload))
+
+            if not svc_calls:
+                return [], f"incompatible_device_action:{action}:{target.domains}"
+
+            verb_map = {
+                "on": "Turned on",
+                "off": "Turned off",
+                "lock": "Locked",
+                "unlock": "Unlocked",
+                "play": "Resumed",
+                "pause": "Paused",
+                "stop": "Stopped",
+                "mute": "Muted",
+                "unmute": "Unmuted",
+            }
+            summary = f"{verb_map.get(action, action.capitalize())} {target.label}"
+            if speed is not None and action == "on":
+                summary += f" at {int(speed)}%"
+
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments=args,
+                    target=target,
+                    kind="service",
+                    service_calls=tuple(svc_calls),
+                    summary_text=summary,
+                )
+            )
+
+        elif name == "set_thermostat":
+            raw_target = args.get("target")
+            if raw_target is None and toolset.default_thermostat is not None:
+                target = toolset.default_thermostat
+            else:
+                target = _resolve_target(name, raw_target, toolset)
+
+            temp = args.get("temperature")
+            mode = args.get("mode")
+            if target is None or not isinstance(temp, (int, float)):
+                return [], f"invalid_thermostat_call:{args}"
+            temp_val = round(temp)
+            if not (min_temp <= temp_val <= max_temp):
+                return [], f"temperature_out_of_range:{temp_val}"
+            if mode is not None and mode not in ("heat", "cool", "auto", "off"):
+                return [], f"invalid_hvac_mode:{mode}"
+
+            payload = {"entity_id": list(target.entity_ids), "temperature": temp_val}
+            if mode is not None:
+                payload["hvac_mode"] = mode
+            summary = f"Set {target.label} to {temp_val}{toolset.temp_unit}"
+            if mode is not None:
+                summary += f" ({mode})"
+
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments=args,
+                    target=target,
+                    kind="service",
+                    service_calls=((CLIMATE_DOMAIN, "set_temperature", payload),),
+                    summary_text=summary,
+                )
+            )
+
+        elif name == "control_covers":
+            target = _resolve_target(name, args.get("target"), toolset)
+            action = args.get("action")
+            pos = args.get("position_percent")
+            if target is None or action not in ("open", "close", "stop"):
+                return [], f"invalid_cover_call:{args}"
+            if pos is not None and (not isinstance(pos, (int, float)) or not (0 <= int(pos) <= 100)):
+                return [], f"invalid_position:{pos}"
+
+            if pos is not None:
+                svc = "set_cover_position"
+                payload = {"entity_id": list(target.entity_ids), "position": int(pos)}
+                summary = f"Set {target.label} to {int(pos)}%"
+            else:
+                svc_map = {
+                    "open": ("open_cover", "Opened"),
+                    "close": ("close_cover", "Closed"),
+                    "stop": ("stop_cover", "Stopped"),
+                }
+                svc, verb = svc_map[action]
+                payload = {"entity_id": list(target.entity_ids)}
+                summary = f"{verb} {target.label}"
+
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments=args,
+                    target=target,
+                    kind="service",
+                    service_calls=((COVER_DOMAIN, svc, payload),),
+                    summary_text=summary,
+                )
+            )
+
+        elif name == "activate_scene_or_script":
+            target = _resolve_target(name, args.get("name"), toolset)
+            if target is None:
+                return [], f"invalid_scene_or_script:{args}"
+            calls: list[tuple[str, str, dict[str, Any]]] = []
+            for eid in target.entity_ids:
+                dom = eid.split(".", 1)[0]
+                if dom in ("scene", "script"):
+                    calls.append((dom, "turn_on", {"entity_id": eid}))
+            if not calls:
+                return [], f"no_scene_or_script_entities:{target}"
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments=args,
+                    target=target,
+                    kind="service",
+                    service_calls=tuple(calls),
+                    summary_text=f"Activated {target.label}",
+                )
+            )
+
+        elif name == "get_device_state":
+            target = _resolve_target(name, args.get("target"), toolset)
+            aspect = args.get("aspect")
+            if target is None:
+                return [], f"invalid_state_query:{args}"
+            if aspect is not None and aspect not in (
+                "status",
+                "temperature",
+                "humidity",
+                "brightness",
+                "battery",
+            ):
+                return [], f"invalid_aspect:{aspect}"
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments=args,
+                    target=target,
+                    kind="state_query",
+                )
+            )
+
+        else:
+            return [], f"unknown_tool:{name}"
+
+    return resolved, None
+
+
+def _format_state_query(
+    hass: HomeAssistant,
+    target: TargetRef,
+    aspect: str | None,
+) -> str:
+    """Format a natural spoken answer for a Needle state query."""
+    states = [s for eid in target.entity_ids if (s := hass.states.get(eid)) is not None]
+    if not states:
+        return f"I couldn't find a current state for {target.label}."
+
+    # If the user asked for a specific aspect on an area/group, prioritize matching sensors/attributes
+    if aspect and aspect != "status":
+        matched: list[str] = []
+        for st in states:
+            fname = _normalize_label(st.attributes.get("friendly_name") or st.entity_id)
+            dev_class = str(st.attributes.get("device_class") or "").lower()
+            unit = st.attributes.get("unit_of_measurement") or ""
+
+            if aspect == "temperature":
+                if dev_class == "temperature":
+                    matched.append(f"{fname} is {st.state}{unit}")
+                elif "current_temperature" in st.attributes:
+                    matched.append(
+                        f"{fname} is {st.attributes['current_temperature']}"
+                        f"{st.attributes.get('temperature_unit', '')}"
+                    )
+            elif aspect == "humidity":
+                if dev_class == "humidity":
+                    matched.append(f"{fname} is {st.state}{unit}")
+                elif "current_humidity" in st.attributes:
+                    matched.append(f"{fname} humidity is {st.attributes['current_humidity']}%")
+            elif aspect == "brightness" and st.domain == LIGHT_DOMAIN:
+                bri = st.attributes.get("brightness")
+                if bri is not None:
+                    pct = round(int(bri) * 100 / 255)
+                    matched.append(f"{fname} is at {pct}% brightness")
+                else:
+                    matched.append(f"{fname} is {st.state}")
+            elif aspect == "battery" and dev_class == "battery":
+                matched.append(f"{fname} is at {st.state}{unit or '%'}")
+
+        if matched:
+            return ", ".join(matched) + "."
+
+    # General status formatting
+    parts: list[str] = []
+    for st in states[:5]:
+        fname = _normalize_label(st.attributes.get("friendly_name") or st.entity_id)
+        unit = st.attributes.get("unit_of_measurement") or ""
+        if st.domain == CLIMATE_DOMAIN and "current_temperature" in st.attributes:
+            parts.append(
+                f"{fname} is {st.state} at {st.attributes['current_temperature']}"
+                f"{st.attributes.get('temperature_unit', '')}"
+            )
+        elif st.domain == LIGHT_DOMAIN and st.state == "on" and st.attributes.get("brightness") is not None:
+            pct = round(int(st.attributes["brightness"]) * 100 / 255)
+            parts.append(f"{fname} is on at {pct}%")
+        elif unit:
+            parts.append(f"{fname} is {st.state}{unit}")
+        else:
+            parts.append(f"{fname} is {st.state}")
+
+    if len(states) > 5:
+        parts.append(f"and {len(states) - 5} more")
+
+    return ", ".join(parts) + "."
+
+
+async def async_execute_actions(
+    hass: HomeAssistant,
+    actions: list[ResolvedAction],
+    context: Context | None = None,
+) -> str:
+    """Execute validated Needle actions in Home Assistant and return spoken reply text."""
+    responses: list[str] = []
+
+    for action in actions:
+        if action.kind == "state_query" and action.target is not None:
+            responses.append(
+                _format_state_query(hass, action.target, action.arguments.get("aspect"))
+            )
+            continue
+
+        for domain, service, service_data in action.service_calls:
+            _LOGGER.debug(
+                "Needle executing HA service %s.%s with %s", domain, service, service_data
+            )
+            await hass.services.async_call(
+                domain,
+                service,
+                service_data,
+                blocking=True,
+                context=context,
+            )
+
+        if action.summary_text:
+            responses.append(action.summary_text)
+
+    if not responses:
+        return "Done."
+    if len(responses) == 1:
+        text = responses[0]
+        return text if text.endswith(".") else f"{text}."
+
+    # Combine multiple responses gracefully
+    cleaned = [r.rstrip(".") for r in responses]
+    return "; ".join(cleaned) + "."
