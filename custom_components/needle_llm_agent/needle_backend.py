@@ -108,14 +108,22 @@ def evaluate_needle_result(
                 escalation_reason="needle_negation",
                 latency_ms=latency_ms,
             )
-        # For set_alarm, validate_calls() performs 12h/24h hour & minute grounding directly
-        # (Cactus's literal-digit grounder flags "6:30 pm" -> hour=18 and default minute=0).
+        # For set_alarm and control_device.volume_steps, validate_calls() performs
+        # numeric + word-form grounding directly (Cactus's literal-digit grounder flags
+        # "6:30 pm" -> hour=18, default minute=0, and spoken numbers like "by five" -> 5).
         raw_ungrounded = list(validation.get("ungrounded") or [])
         all_set_alarm = all(c.get("name") == "set_alarm" for c in calls)
+        has_volume_step = any(
+            c.get("name") == "control_device"
+            and isinstance(c.get("arguments"), dict)
+            and c["arguments"].get("action") in ("volume_up", "volume_down")
+            for c in calls
+        )
         ungrounded = [
             field
             for field in raw_ungrounded
             if not (all_set_alarm and field in ("set_alarm.hour", "set_alarm.minute"))
+            and not (has_volume_step and field == "control_device.volume_steps")
         ]
         if ungrounded:
             return NeedleRouteResult(

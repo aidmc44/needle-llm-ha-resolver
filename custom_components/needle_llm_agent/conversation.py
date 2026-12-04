@@ -255,8 +255,9 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
                 needle_calls,
             )
             now_local = dt_util.now()
+            # Include local date (not minute) so llama.cpp's system-prompt KV cache stays warm all day
             stage3_guidance = (
-                f"Current local date and time: {now_local.strftime('%Y-%m-%d %H:%M %Z (%A)')}. "
+                f"Current local date: {now_local.strftime('%Y-%m-%d (%A)')}. "
                 "Always use this exact current year/date when setting alarms or schedules. "
                 "Respond in 1 to 2 short plain spoken sentences with no markdown, "
                 "no bullet lists, and no verbose troubleshooting."

@@ -249,3 +249,104 @@ def test_transient_unavailable_state_does_not_bust_toolset_fingerprint() -> None
     assert "Kitchen Ceiling" in ts_offline.target_map["control_lights"]
 
 
+@pytest.mark.asyncio
+async def test_universal_tv_and_speaker_volume_step_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from homeassistant.core import State
+
+    # Avoid real sleep in unit tests
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    hass = FakeHass(
+        states=[
+            # Roku-style TV: supports VOLUME_STEP (1024), NOT VOLUME_SET (4)
+            State(
+                "media_player.living_room_magic_mirror",
+                "on",
+                {"friendly_name": "Magic Mirror", "supported_features": 151481},
+            ),
+            # Speaker that only supports VOLUME_SET (4), NOT VOLUME_STEP (1024)
+            State(
+                "media_player.patio_speaker",
+                "playing",
+                {"friendly_name": "Patio Speaker", "supported_features": 4, "volume_level": 0.6},
+            ),
+        ],
+        exposed={"media_player.living_room_magic_mirror", "media_player.patio_speaker"},
+    )
+    toolset = build_needle_toolset(hass)
+
+    # 1. Roku TV volume down by 5 (spoken word "five" grounded cleanly)
+    actions, err = validate_calls(
+        [
+            {
+                "name": "control_device",
+                "arguments": {
+                    "target": "Magic Mirror",
+                    "action": "volume_down",
+                    "volume_steps": 5,
+                },
+            }
+        ],
+        toolset,
+        user_text="turn the volume down on magic mirror by five",
+    )
+    assert err is None
+    reply = await async_execute_actions(hass, actions)
+    assert reply == "Turned down Magic Mirror volume by 5."
+    assert hass.services.async_call.await_count == 5
+    for call in hass.services.async_call.await_args_list:
+        assert call.args[0] == "media_player"
+        assert call.args[1] == "volume_down"
+        assert call.args[2] == {"entity_id": "media_player.living_room_magic_mirror"}
+
+    # 2. VOLUME_SET-only speaker falls back to volume_set cleanly (+2 steps = +0.10)
+    hass.services.async_call.reset_mock()
+    actions2, err2 = validate_calls(
+        [
+            {
+                "name": "control_device",
+                "arguments": {
+                    "target": "Patio Speaker",
+                    "action": "volume_up",
+                    "volume_steps": 2,
+                },
+            }
+        ],
+        toolset,
+        user_text="turn up Patio Speaker volume by 2",
+    )
+    assert err2 is None
+    reply2 = await async_execute_actions(hass, actions2)
+    assert reply2 == "Turned up Patio Speaker volume by 2."
+    assert hass.services.async_call.await_count == 1
+    call2 = hass.services.async_call.await_args
+    assert call2.args[0] == "media_player"
+    assert call2.args[1] == "volume_set"
+    assert call2.args[2] == {"entity_id": "media_player.patio_speaker", "volume_level": 0.7}
+
+    # 3. Ungrounded hallucinated step count is rejected
+    bad_actions, bad_err = validate_calls(
+        [
+            {
+                "name": "control_device",
+                "arguments": {
+                    "target": "Magic Mirror",
+                    "action": "volume_down",
+                    "volume_steps": 12,
+                },
+            }
+        ],
+        toolset,
+        user_text="turn down magic mirror volume",
+    )
+    assert bad_actions == []
+    assert bad_err is not None and "ungrounded_volume_steps" in bad_err
+
+

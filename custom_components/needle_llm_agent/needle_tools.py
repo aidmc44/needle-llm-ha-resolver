@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -57,8 +58,36 @@ NEEDLE_SYSTEM_BASE = (
 )
 
 # Keep Needle 3's byte-level grammar compact so CPU decoding stays fast & confident
-MAX_DEVICE_TARGETS = 20
+MAX_DEVICE_TARGETS = 24
 MAX_STATE_TARGETS = 20
+MAX_VOLUME_STEPS = 20
+
+# Home Assistant MediaPlayerEntityFeature bit flags
+MEDIA_FEATURE_VOLUME_SET = 4
+MEDIA_FEATURE_VOLUME_STEP = 1024
+
+_NUMBER_WORDS: dict[int, str] = {
+    1: "one",
+    2: "two",
+    3: "three",
+    4: "four",
+    5: "five",
+    6: "six",
+    7: "seven",
+    8: "eight",
+    9: "nine",
+    10: "ten",
+    11: "eleven",
+    12: "twelve",
+    13: "thirteen",
+    14: "fourteen",
+    15: "fifteen",
+    16: "sixteen",
+    17: "seventeen",
+    18: "eighteen",
+    19: "nineteen",
+    20: "twenty",
+}
 
 
 @dataclass(frozen=True)
@@ -315,10 +344,16 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
     if devices:
         dev_targets = _register_targets(devices, include_areas=True)
         if len(dev_targets) > MAX_DEVICE_TARGETS:
-            # Prefer areas first, then shortest/cleanest primary names
+            # Prefer areas first, then TVs/media players/locks/fans, then shortest primary names
+            priority_dev_domains = {"media_player", "lock", "fan"}
             sorted_dev = sorted(
                 dev_targets.items(),
-                key=lambda kv: (kv[1].area_id is None, len(kv[0]), kv[0].lower()),
+                key=lambda kv: (
+                    kv[1].area_id is None,
+                    not bool(set(kv[1].domains) & priority_dev_domains),
+                    len(kv[0]),
+                    kv[0].lower(),
+                ),
             )[:MAX_DEVICE_TARGETS]
             dev_targets = dict(sorted_dev)
         target_map["control_device"] = dev_targets
@@ -329,7 +364,7 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
         if "lock" in exposed_dev_domains:
             actions.extend(["lock", "unlock"])
         if "media_player" in exposed_dev_domains:
-            actions.extend(["play", "pause", "stop", "mute", "unmute"])
+            actions.extend(["play", "pause", "stop", "mute", "unmute", "volume_up", "volume_down"])
 
         dev_props: dict[str, Any] = {
             "target": {
@@ -350,12 +385,23 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
                 "maximum": 100,
                 "description": "Fan speed percentage 0 to 100; include only when stated.",
             }
+        if "media_player" in exposed_dev_domains:
+            dev_props["volume_steps"] = {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_VOLUME_STEPS,
+                "description": (
+                    "Number of volume steps for volume_up or volume_down; "
+                    "omit unless a step count is explicitly stated."
+                ),
+            }
 
         tools.append(
             {
                 "name": "control_device",
                 "description": (
-                    "Control switches, fans, locks, or media players. "
+                    "Control switches, fans, locks, TVs, or media players "
+                    "(power, playback, mute, volume_up, volume_down). "
                     "Never use for lights, thermostats, or blinds/covers."
                 ),
                 "parameters": {
@@ -667,17 +713,58 @@ def validate_calls(
             target = _resolve_target(name, args.get("target"), toolset)
             action = args.get("action")
             speed = args.get("speed_percent")
+            raw_steps = args.get("volume_steps")
             if target is None or not isinstance(action, str):
                 return [], f"invalid_device_call:{args}"
             if speed is not None and (not isinstance(speed, (int, float)) or not (0 <= int(speed) <= 100)):
                 return [], f"invalid_speed:{speed}"
+            if raw_steps is not None and (
+                not isinstance(raw_steps, (int, float))
+                or not (1 <= int(raw_steps) <= MAX_VOLUME_STEPS)
+            ):
+                return [], f"invalid_volume_steps:{raw_steps}"
 
-            svc_calls: list[tuple[str, str, dict[str, Any]]] = []
             # Group target entities by domain and verify action compatibility
             by_domain: dict[str, list[str]] = {}
             for eid in target.entity_ids:
                 dom = eid.split(".", 1)[0]
                 by_domain.setdefault(dom, []).append(eid)
+
+            # Universal TV/speaker volume_up & volume_down (works for VOLUME_STEP and VOLUME_SET)
+            if action in ("volume_up", "volume_down"):
+                mp_eids = by_domain.get("media_player")
+                if not mp_eids:
+                    return [], f"incompatible_device_action:{action}:{target.domains}"
+                steps = int(raw_steps) if raw_steps is not None else 1
+                if raw_steps is not None and steps > 1 and user_text:
+                    lowered = user_text.lower()
+                    word = _NUMBER_WORDS.get(steps, "")
+                    digit_hit = bool(re.search(rf"\b{steps}\b", lowered))
+                    word_hit = bool(word and re.search(rf"\b{re.escape(word)}\b", lowered))
+                    if not (digit_hit or word_hit):
+                        return [], f"ungrounded_volume_steps:{steps}"
+                direction_word = "up" if action == "volume_up" else "down"
+                summary = f"Turned {direction_word} {target.label} volume"
+                if steps > 1:
+                    summary += f" by {steps}"
+                mp_target = TargetRef(
+                    label=target.label,
+                    entity_ids=tuple(mp_eids),
+                    domains=("media_player",),
+                    area_id=target.area_id,
+                )
+                resolved.append(
+                    ResolvedAction(
+                        tool_name=name,
+                        arguments={**args, "volume_steps": steps},
+                        target=mp_target,
+                        kind="volume_step",
+                        summary_text=summary,
+                    )
+                )
+                continue
+
+            svc_calls: list[tuple[str, str, dict[str, Any]]] = []
 
             for dom, eids in by_domain.items():
                 if dom in ("switch", "input_boolean") and action in ("on", "off"):
@@ -1011,6 +1098,49 @@ async def async_execute_actions(
             responses.append(
                 _format_state_query(hass, action.target, action.arguments.get("aspect"))
             )
+            continue
+
+        if action.kind == "volume_step" and action.target is not None:
+            mp_action = str(action.arguments.get("action") or "volume_down")
+            steps = max(1, min(MAX_VOLUME_STEPS, int(action.arguments.get("volume_steps", 1))))
+            direction = 1 if mp_action == "volume_up" else -1
+            executed_any = False
+
+            for eid in action.target.entity_ids:
+                st = hass.states.get(eid)
+                features = int(st.attributes.get("supported_features", 0)) if st else 0
+
+                if (features & MEDIA_FEATURE_VOLUME_STEP) or features == 0:
+                    for step_idx in range(steps):
+                        await hass.services.async_call(
+                            "media_player",
+                            mp_action,
+                            {"entity_id": eid},
+                            blocking=True,
+                            context=context,
+                        )
+                        if step_idx + 1 < steps:
+                            await asyncio.sleep(0.08)
+                    executed_any = True
+                elif features & MEDIA_FEATURE_VOLUME_SET:
+                    current_vol = st.attributes.get("volume_level") if st else None
+                    base_vol = float(current_vol) if isinstance(current_vol, (int, float)) else 0.5
+                    new_vol = max(0.0, min(1.0, round(base_vol + direction * steps * 0.05, 2)))
+                    await hass.services.async_call(
+                        "media_player",
+                        "volume_set",
+                        {"entity_id": eid, "volume_level": new_vol},
+                        blocking=True,
+                        context=context,
+                    )
+                    executed_any = True
+
+            if not executed_any:
+                raise RuntimeError(
+                    f"No target media_player on {action.target.label} supports volume control"
+                )
+            if action.summary_text:
+                responses.append(action.summary_text)
             continue
 
         for domain, service, service_data in action.service_calls:

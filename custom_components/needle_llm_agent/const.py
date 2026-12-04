@@ -73,7 +73,7 @@ DEFAULT_PROMPT = (
 
 # Safety limits & background cache refresh
 MAX_TOOL_ITERATIONS = 10
-NEEDLE_MAX_NEW_TOKENS = 256
+NEEDLE_MAX_NEW_TOKENS = 96
 NEEDLE_REFRESH_INTERVAL_SECONDS = 300  # Check for toolset changes every 5 minutes
 
 # Domains exposed to Needle's compact tool surface
