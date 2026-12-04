@@ -12,5 +12,5 @@
     "cactus-compute>=4.3.1",
     "voluptuous-openapi>=0.1.0"
   ],
-  "version": "0.2.6"
+  "version": "0.2.7"
 }

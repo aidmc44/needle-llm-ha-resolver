@@ -88,6 +88,38 @@ _NUMBER_WORDS: dict[int, str] = {
     19: "nineteen",
     20: "twenty",
 }
+_WORD_TO_NUMBER: dict[str, int] = {w: n for n, w in _NUMBER_WORDS.items()}
+
+
+def _extract_volume_steps(user_text: str) -> int | None:
+    """Deterministically extract an explicit volume step count (1..20) from spoken/typed text."""
+    lowered = user_text.lower()
+    # Match "by 5", "by five", "5 steps", "five ticks", "up 4", "down 3"
+    patterns = (
+        r"\bby\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b",
+        r"\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\s+(?:steps?|times?|notches?|ticks?|levels?|clicks?|points?)\b",
+        r"\b(?:up|down|louder|quieter|softer)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b",
+    )
+    for pat in patterns:
+        m = re.search(pat, lowered)
+        if not m:
+            continue
+        tok = m.group(1)
+        val = int(tok) if tok.isdigit() else _WORD_TO_NUMBER.get(tok)
+        if val is not None and 1 <= val <= MAX_VOLUME_STEPS:
+            return val
+    return None
+
+
+def toolset_matches_trigger(toolset: NeedleToolset, user_text: str) -> bool:
+    """Return True if any regex-triggered tool in toolset matches user_text."""
+    if not user_text:
+        return False
+    for tool in toolset.tools:
+        for pattern in tool.get("triggers") or ():
+            if re.search(pattern, user_text, re.IGNORECASE):
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -364,7 +396,7 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
         if "lock" in exposed_dev_domains:
             actions.extend(["lock", "unlock"])
         if "media_player" in exposed_dev_domains:
-            actions.extend(["play", "pause", "stop", "mute", "unmute", "volume_up", "volume_down"])
+            actions.extend(["play", "pause", "stop"])
 
         dev_props: dict[str, Any] = {
             "target": {
@@ -385,28 +417,60 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
                 "maximum": 100,
                 "description": "Fan speed percentage 0 to 100; include only when stated.",
             }
-        if "media_player" in exposed_dev_domains:
-            dev_props["volume_steps"] = {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": MAX_VOLUME_STEPS,
-                "description": (
-                    "Number of volume steps for volume_up or volume_down; "
-                    "omit unless a step count is explicitly stated."
-                ),
-            }
 
         tools.append(
             {
                 "name": "control_device",
                 "description": (
                     "Control switches, fans, locks, TVs, or media players "
-                    "(power, playback, mute, volume_up, volume_down). "
+                    "(power and playback). For volume or mute, use adjust_volume. "
                     "Never use for lights, thermostats, or blinds/covers."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": dev_props,
+                    "required": ["target", "action"],
+                },
+            }
+        )
+
+    # 2b. Dedicated triggered Volume Control for all exposed TVs & media players
+    media_players = [item for item in devices if item[0].domain == "media_player"]
+    if media_players:
+        mp_targets = _register_targets(media_players, include_areas=True)
+        target_map["adjust_volume"] = mp_targets
+        tools.append(
+            {
+                "name": "adjust_volume",
+                "description": (
+                    "Turn TV or speaker volume up or down by a number of steps, or mute/unmute it. "
+                    "Omit steps unless a number is explicitly stated."
+                ),
+                "triggers": [
+                    r"\bvolume\b",
+                    r"\b(louder|quieter|softer)\b",
+                    r"\b(mute|unmute)\b",
+                ],
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "enum": list(mp_targets.keys()),
+                            "description": "Exposed TV, speaker, or room name.",
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["up", "down", "mute", "unmute"],
+                            "description": "Volume direction or mute action.",
+                        },
+                        "steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_VOLUME_STEPS,
+                            "description": "Number of volume steps (1 to 20); omit if not stated.",
+                        },
+                    },
                     "required": ["target", "action"],
                 },
             }
@@ -709,62 +773,94 @@ def validate_calls(
                 )
             )
 
-        elif name == "control_device":
+        elif name == "adjust_volume":
             target = _resolve_target(name, args.get("target"), toolset)
             action = args.get("action")
-            speed = args.get("speed_percent")
-            raw_steps = args.get("volume_steps")
-            if target is None or not isinstance(action, str):
-                return [], f"invalid_device_call:{args}"
-            if speed is not None and (not isinstance(speed, (int, float)) or not (0 <= int(speed) <= 100)):
-                return [], f"invalid_speed:{speed}"
+            raw_steps = args.get("steps")
+            if target is None or action not in ("up", "down", "mute", "unmute"):
+                return [], f"invalid_volume_call:{args}"
+
+            mp_eids = tuple(eid for eid in target.entity_ids if eid.startswith("media_player."))
+            if not mp_eids:
+                return [], f"incompatible_volume_target:{target.domains}"
+
+            if action in ("mute", "unmute"):
+                is_muted = action == "mute"
+                verb = "Muted" if is_muted else "Unmuted"
+                resolved.append(
+                    ResolvedAction(
+                        tool_name=name,
+                        arguments=args,
+                        target=target,
+                        kind="service",
+                        service_calls=(
+                            (
+                                "media_player",
+                                "volume_mute",
+                                {"entity_id": list(mp_eids), "is_volume_muted": is_muted},
+                            ),
+                        ),
+                        summary_text=f"{verb} {target.label}",
+                    )
+                )
+                continue
+
             if raw_steps is not None and (
                 not isinstance(raw_steps, (int, float))
                 or not (1 <= int(raw_steps) <= MAX_VOLUME_STEPS)
             ):
                 return [], f"invalid_volume_steps:{raw_steps}"
 
-            # Group target entities by domain and verify action compatibility
-            by_domain: dict[str, list[str]] = {}
-            for eid in target.entity_ids:
-                dom = eid.split(".", 1)[0]
-                by_domain.setdefault(dom, []).append(eid)
-
-            # Universal TV/speaker volume_up & volume_down (works for VOLUME_STEP and VOLUME_SET)
-            if action in ("volume_up", "volume_down"):
-                mp_eids = by_domain.get("media_player")
-                if not mp_eids:
-                    return [], f"incompatible_device_action:{action}:{target.domains}"
-                steps = int(raw_steps) if raw_steps is not None else 1
-                if raw_steps is not None and steps > 1 and user_text:
+            extracted_steps = _extract_volume_steps(user_text) if user_text else None
+            if raw_steps is not None:
+                steps = int(raw_steps)
+                if steps > 1 and user_text:
                     lowered = user_text.lower()
                     word = _NUMBER_WORDS.get(steps, "")
                     digit_hit = bool(re.search(rf"\b{steps}\b", lowered))
                     word_hit = bool(word and re.search(rf"\b{re.escape(word)}\b", lowered))
                     if not (digit_hit or word_hit):
                         return [], f"ungrounded_volume_steps:{steps}"
-                direction_word = "up" if action == "volume_up" else "down"
-                summary = f"Turned {direction_word} {target.label} volume"
-                if steps > 1:
-                    summary += f" by {steps}"
-                mp_target = TargetRef(
-                    label=target.label,
-                    entity_ids=tuple(mp_eids),
-                    domains=("media_player",),
-                    area_id=target.area_id,
+            elif extracted_steps is not None:
+                # Deterministically recover explicit spoken steps ("by 5", "five steps") if omitted
+                steps = extracted_steps
+            else:
+                steps = 1
+
+            summary = f"Turned {action} {target.label} volume"
+            if steps > 1:
+                summary += f" by {steps}"
+            mp_target = TargetRef(
+                label=target.label,
+                entity_ids=mp_eids,
+                domains=("media_player",),
+                area_id=target.area_id,
+            )
+            resolved.append(
+                ResolvedAction(
+                    tool_name=name,
+                    arguments={**args, "action": f"volume_{action}", "volume_steps": steps},
+                    target=mp_target,
+                    kind="volume_step",
+                    summary_text=summary,
                 )
-                resolved.append(
-                    ResolvedAction(
-                        tool_name=name,
-                        arguments={**args, "volume_steps": steps},
-                        target=mp_target,
-                        kind="volume_step",
-                        summary_text=summary,
-                    )
-                )
-                continue
+            )
+
+        elif name == "control_device":
+            target = _resolve_target(name, args.get("target"), toolset)
+            action = args.get("action")
+            speed = args.get("speed_percent")
+            if target is None or not isinstance(action, str):
+                return [], f"invalid_device_call:{args}"
+            if speed is not None and (not isinstance(speed, (int, float)) or not (0 <= int(speed) <= 100)):
+                return [], f"invalid_speed:{speed}"
 
             svc_calls: list[tuple[str, str, dict[str, Any]]] = []
+            # Group target entities by domain and verify action compatibility
+            by_domain: dict[str, list[str]] = {}
+            for eid in target.entity_ids:
+                dom = eid.split(".", 1)[0]
+                by_domain.setdefault(dom, []).append(eid)
 
             for dom, eids in by_domain.items():
                 if dom in ("switch", "input_boolean") and action in ("on", "off"):
@@ -1120,7 +1216,7 @@ async def async_execute_actions(
                             context=context,
                         )
                         if step_idx + 1 < steps:
-                            await asyncio.sleep(0.08)
+                            await asyncio.sleep(0.18)
                     executed_any = True
                 elif features & MEDIA_FEATURE_VOLUME_SET:
                     current_vol = st.attributes.get("volume_level") if st else None

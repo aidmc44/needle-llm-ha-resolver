@@ -46,7 +46,12 @@ from .const import (
     FALLBACK_MODE_DIRECT,
     MAX_TOOL_ITERATIONS,
 )
-from .needle_tools import async_execute_actions, build_needle_toolset, validate_calls
+from .needle_tools import (
+    async_execute_actions,
+    build_needle_toolset,
+    toolset_matches_trigger,
+    validate_calls,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -164,13 +169,17 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
         # Stage 2: Cactus Needle 3 (fast local tool-calling router)
         # ------------------------------------------------------------------
         if needle_enabled and clean_text:
-            if skip_followup and self._is_multi_turn_followup(user_input, chat_log):
+            toolset = runtime.cached_toolset
+            if toolset is None:
+                toolset = build_needle_toolset(self.hass)
+                runtime.cached_toolset = toolset
+            if (
+                skip_followup
+                and self._is_multi_turn_followup(user_input, chat_log)
+                and not toolset_matches_trigger(toolset, clean_text)
+            ):
                 escalation_reason = "multi_turn_followup"
             else:
-                toolset = runtime.cached_toolset
-                if toolset is None:
-                    toolset = build_needle_toolset(self.hass)
-                    runtime.cached_toolset = toolset
                 needle_res = await runtime.needle_backend.async_route(
                     clean_text,
                     toolset,

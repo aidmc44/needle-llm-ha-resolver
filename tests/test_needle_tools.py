@@ -281,16 +281,17 @@ async def test_universal_tv_and_speaker_volume_step_control(
         exposed={"media_player.living_room_magic_mirror", "media_player.patio_speaker"},
     )
     toolset = build_needle_toolset(hass)
+    assert any(t["name"] == "adjust_volume" for t in toolset.tools)
 
     # 1. Roku TV volume down by 5 (spoken word "five" grounded cleanly)
     actions, err = validate_calls(
         [
             {
-                "name": "control_device",
+                "name": "adjust_volume",
                 "arguments": {
                     "target": "Magic Mirror",
-                    "action": "volume_down",
-                    "volume_steps": 5,
+                    "action": "down",
+                    "steps": 5,
                 },
             }
         ],
@@ -306,16 +307,33 @@ async def test_universal_tv_and_speaker_volume_step_control(
         assert call.args[1] == "volume_down"
         assert call.args[2] == {"entity_id": "media_player.living_room_magic_mirror"}
 
+    # 1b. If Needle omits `steps`, validate_calls extracts "by 4" from user_text deterministically
+    hass.services.async_call.reset_mock()
+    actions_auto, err_auto = validate_calls(
+        [
+            {
+                "name": "adjust_volume",
+                "arguments": {"target": "Magic Mirror", "action": "up"},
+            }
+        ],
+        toolset,
+        user_text="Turn the volume up on Magic Mirror by 4.",
+    )
+    assert err_auto is None
+    reply_auto = await async_execute_actions(hass, actions_auto)
+    assert reply_auto == "Turned up Magic Mirror volume by 4."
+    assert hass.services.async_call.await_count == 4
+
     # 2. VOLUME_SET-only speaker falls back to volume_set cleanly (+2 steps = +0.10)
     hass.services.async_call.reset_mock()
     actions2, err2 = validate_calls(
         [
             {
-                "name": "control_device",
+                "name": "adjust_volume",
                 "arguments": {
                     "target": "Patio Speaker",
-                    "action": "volume_up",
-                    "volume_steps": 2,
+                    "action": "up",
+                    "steps": 2,
                 },
             }
         ],
@@ -335,11 +353,11 @@ async def test_universal_tv_and_speaker_volume_step_control(
     bad_actions, bad_err = validate_calls(
         [
             {
-                "name": "control_device",
+                "name": "adjust_volume",
                 "arguments": {
                     "target": "Magic Mirror",
-                    "action": "volume_down",
-                    "volume_steps": 12,
+                    "action": "down",
+                    "steps": 12,
                 },
             }
         ],

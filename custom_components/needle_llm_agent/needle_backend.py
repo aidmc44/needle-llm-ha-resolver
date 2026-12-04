@@ -108,22 +108,17 @@ def evaluate_needle_result(
                 escalation_reason="needle_negation",
                 latency_ms=latency_ms,
             )
-        # For set_alarm and control_device.volume_steps, validate_calls() performs
-        # numeric + word-form grounding directly (Cactus's literal-digit grounder flags
-        # "6:30 pm" -> hour=18, default minute=0, and spoken numbers like "by five" -> 5).
+        # For set_alarm and adjust_volume, validate_calls() performs numeric + word-form
+        # grounding directly (Cactus's literal-digit grounder flags "6:30 pm" -> hour=18,
+        # default minute=0, and spoken numbers like "by five" -> steps=5).
         raw_ungrounded = list(validation.get("ungrounded") or [])
         all_set_alarm = all(c.get("name") == "set_alarm" for c in calls)
-        has_volume_step = any(
-            c.get("name") == "control_device"
-            and isinstance(c.get("arguments"), dict)
-            and c["arguments"].get("action") in ("volume_up", "volume_down")
-            for c in calls
-        )
+        all_adjust_volume = all(c.get("name") == "adjust_volume" for c in calls)
         ungrounded = [
             field
             for field in raw_ungrounded
             if not (all_set_alarm and field in ("set_alarm.hour", "set_alarm.minute"))
-            and not (has_volume_step and field == "control_device.volume_steps")
+            and not (all_adjust_volume and field == "adjust_volume.steps")
         ]
         if ungrounded:
             return NeedleRouteResult(
@@ -137,9 +132,9 @@ def evaluate_needle_result(
                 latency_ms=latency_ms,
             )
 
-    # Triggered set_alarm calls are strictly regex-gated + hour-validated, so allow a lower floor
+    # Regex-triggered tools (set_alarm, adjust_volume) are strictly target & value validated
     effective_threshold = confidence_threshold
-    if len(calls) == 1 and calls[0].get("name") == "set_alarm":
+    if len(calls) == 1 and calls[0].get("name") in ("set_alarm", "adjust_volume"):
         effective_threshold = min(confidence_threshold, 0.30)
 
     if confidence is not None and confidence < effective_threshold:
