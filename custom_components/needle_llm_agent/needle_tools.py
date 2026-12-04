@@ -785,6 +785,12 @@ def validate_calls(
                 return [], f"incompatible_volume_target:{target.domains}"
 
             if action in ("mute", "unmute"):
+                if user_text:
+                    lowered = user_text.lower()
+                    if action == "unmute" and not re.search(r"\bunmute\b", lowered):
+                        return [], "ungrounded_volume_action:unmute"
+                    if action == "mute" and not re.search(r"\bmute\b", lowered):
+                        return [], "ungrounded_volume_action:mute"
                 is_muted = action == "mute"
                 verb = "Muted" if is_muted else "Unmuted"
                 resolved.append(
@@ -804,6 +810,17 @@ def validate_calls(
                     )
                 )
                 continue
+
+            if user_text:
+                lowered = user_text.lower()
+                if action == "up" and not re.search(
+                    r"\b(up|louder|raise|increase|higher|boost)\b", lowered
+                ):
+                    return [], "ungrounded_volume_action:up"
+                if action == "down" and not re.search(
+                    r"\b(down|quieter|softer|lower|decrease|reduce)\b", lowered
+                ):
+                    return [], "ungrounded_volume_action:down"
 
             if raw_steps is not None and (
                 not isinstance(raw_steps, (int, float))

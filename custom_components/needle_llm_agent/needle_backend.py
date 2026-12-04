@@ -132,10 +132,12 @@ def evaluate_needle_result(
                 latency_ms=latency_ms,
             )
 
-    # Regex-triggered tools (set_alarm, adjust_volume) are strictly target & value validated
+    # Regex-triggered tools (set_alarm, adjust_volume) are strictly target, direction & value validated
     effective_threshold = confidence_threshold
-    if len(calls) == 1 and calls[0].get("name") in ("set_alarm", "adjust_volume"):
+    if len(calls) == 1 and calls[0].get("name") == "set_alarm":
         effective_threshold = min(confidence_threshold, 0.30)
+    elif len(calls) == 1 and calls[0].get("name") == "adjust_volume":
+        effective_threshold = min(confidence_threshold, 0.15)
 
     if confidence is not None and confidence < effective_threshold:
         return NeedleRouteResult(
