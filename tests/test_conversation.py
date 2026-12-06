@@ -306,3 +306,38 @@ async def test_stage3_delegates_to_existing_ha_conversation_agent_and_tracks_fol
     assert len(converse_calls) == 2
     assert sample_hass.fired_events[-1][1]["reason"] == "multi_turn_followup"
 
+
+@pytest.mark.asyncio
+async def test_stage3_fallback_agent_timeout_returns_graceful_speech(
+    sample_hass: FakeHass, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import custom_components.needle_llm_agent.conversation as conv_mod
+
+    needle = _StubNeedleBackend(
+        NeedleRouteResult(handled=False, escalation_reason="needle_refusal", latency_ms=10.0)
+    )
+    entity = _make_entity(
+        sample_hass,
+        needle,
+        _StubLlamaClient([]),
+        options={
+            CONF_FALLBACK_MODE: FALLBACK_MODE_AGENT,
+            CONF_FALLBACK_AGENT_ID: "conversation.models_qwen3_5_4b_q4_k_m_gguf",
+        },
+    )
+
+    async def _slow_converse(**kwargs: Any) -> conversation.ConversationResult:
+        await asyncio.sleep(5)
+        raise AssertionError("should have timed out")
+
+    monkeypatch.setattr(conversation, "async_converse", _slow_converse)
+    monkeypatch.setattr(conv_mod, "STAGE3_AGENT_TIMEOUT_SECONDS", 0.05)
+
+    u = conversation.ConversationInput(text="Cancel the 4.30 a.m. alarm")
+    c = conversation.ChatLog(sample_hass, content=[conversation.UserContent(content=u.text)])
+    res = await entity._async_handle_message(u, c)
+    assert "took too long" in res.response.speech["plain"]["speech"]
+    assert sample_hass.fired_events[-1][1]["route"] == "fallback_timeout"
+

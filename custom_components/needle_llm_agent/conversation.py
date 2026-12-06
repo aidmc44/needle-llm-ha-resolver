@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any, Literal
@@ -45,10 +46,12 @@ from .const import (
     FALLBACK_MODE_AGENT,
     FALLBACK_MODE_DIRECT,
     MAX_TOOL_ITERATIONS,
+    STAGE3_AGENT_TIMEOUT_SECONDS,
 )
 from .needle_tools import (
     async_execute_actions,
     build_needle_toolset,
+    normalize_spoken_times,
     toolset_matches_trigger,
     validate_calls,
 )
@@ -163,7 +166,8 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
         needle_latency_ms: float = 0.0
         needle_calls: list[dict[str, Any]] = []
 
-        clean_text = user_input.text.strip()
+        raw_clean_text = user_input.text.strip()
+        clean_text = normalize_spoken_times(raw_clean_text) if raw_clean_text else ""
 
         # ------------------------------------------------------------------
         # Stage 2: Cactus Needle 3 (fast local tool-calling router)
@@ -278,17 +282,47 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
             )
 
             llm_start = time.perf_counter()
-            result = await conversation.async_converse(
-                hass=self.hass,
-                text=clean_text or user_input.text,
-                conversation_id=user_input.conversation_id,
-                context=user_input.context,
-                language=user_input.language,
-                agent_id=fallback_agent_id,
-                device_id=user_input.device_id,
-                satellite_id=user_input.satellite_id,
-                extra_system_prompt=combined_extra_prompt,
-            )
+            try:
+                result = await asyncio.wait_for(
+                    conversation.async_converse(
+                        hass=self.hass,
+                        text=clean_text or user_input.text,
+                        conversation_id=user_input.conversation_id,
+                        context=user_input.context,
+                        language=user_input.language,
+                        agent_id=fallback_agent_id,
+                        device_id=user_input.device_id,
+                        satellite_id=user_input.satellite_id,
+                        extra_system_prompt=combined_extra_prompt,
+                    ),
+                    timeout=STAGE3_AGENT_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                llm_latency_ms = round((time.perf_counter() - llm_start) * 1000.0, 2)
+                _LOGGER.warning(
+                    "Fallback conversation agent %s timed out after %ds for '%s'",
+                    fallback_agent_id,
+                    STAGE3_AGENT_TIMEOUT_SECONDS,
+                    clean_text or user_input.text,
+                )
+                resp = intent.IntentResponse(language=user_input.language)
+                resp.async_set_speech(
+                    "Sorry, the assistant took too long to respond. Please try again."
+                )
+                self._fire_route_event(
+                    {
+                        "route": "fallback_timeout",
+                        "fallback_agent_id": fallback_agent_id,
+                        "reason": escalation_reason,
+                        "text": user_input.text,
+                        "needle_confidence": needle_confidence,
+                        "needle_latency_ms": needle_latency_ms,
+                        "llm_latency_ms": llm_latency_ms,
+                    }
+                )
+                return conversation.ConversationResult(
+                    response=resp, conversation_id=user_input.conversation_id
+                )
             llm_latency_ms = round((time.perf_counter() - llm_start) * 1000.0, 2)
 
             conv_id = result.conversation_id or user_input.conversation_id

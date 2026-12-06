@@ -90,6 +90,204 @@ _NUMBER_WORDS: dict[int, str] = {
 }
 _WORD_TO_NUMBER: dict[str, int] = {w: n for n, w in _NUMBER_WORDS.items()}
 
+_HOUR_WORDS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+}
+_MINUTE_TENS: dict[str, int] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+}
+_MINUTE_SINGLES: dict[str, int] = {
+    **_WORD_TO_NUMBER,
+}
+
+
+def _parse_spoken_minute_phrase(phrase: str) -> int | None:
+    """Parse spoken English minute phrases like 'fifty', 'oh five', 'thirty five'."""
+    parts = phrase.strip().lower().split()
+    if not parts:
+        return None
+    if len(parts) == 1:
+        tok = parts[0]
+        if tok in _MINUTE_TENS:
+            return _MINUTE_TENS[tok]
+        if tok in _MINUTE_SINGLES and 1 <= _MINUTE_SINGLES[tok] <= 19:
+            return _MINUTE_SINGLES[tok]
+        return None
+    if len(parts) == 2:
+        first, second = parts
+        if first in ("oh", "o") and second in _HOUR_WORDS and _HOUR_WORDS[second] <= 9:
+            return _HOUR_WORDS[second]
+        if first in _MINUTE_TENS and second in _HOUR_WORDS and _HOUR_WORDS[second] <= 9:
+            return _MINUTE_TENS[first] + _HOUR_WORDS[second]
+    return None
+
+
+def normalize_spoken_times(text: str) -> str:
+    """Normalize Whisper/STT clock-time artifacts into standard `H:MM am/pm` form.
+
+    Fixes common ASR formats that confuse both Needle 3 and Qwen:
+    - Dot-separated times: "4.50am", "4.30 a.m.", "alarm for 4.50" -> "4:50 am", "4:30 am"
+    - Literal "colon": "4 colon 50 a.m." -> "4:50 am"
+    - Squished 3-4 digit times in time/alarm context: "the 430 alarm", "for 450 am" -> "4:30", "4:50 am"
+    - Spoken clock words in alarm context: "half past 4", "quarter to 5", "four fifty am"
+    """
+    if not text:
+        return text
+
+    out = text
+
+    # 1. "4 colon 50 a.m." / "4 colon 50" -> "4:50 am" / "4:50"
+    def _colon_word(m: re.Match[str]) -> str:
+        h, mins, mer = int(m.group(1)), m.group(2), m.group(3)
+        mer_clean = f" {mer.replace('.', '').lower()}" if mer else ""
+        return f"{h}:{mins}{mer_clean}"
+
+    out = re.sub(
+        r"\b([01]?\d|2[0-3])\s+colon\s+([0-5]\d)(?:\s*([ap]\.?m(?:\.(?!\w)|\b)))?",
+        _colon_word,
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 2. Dot-separated times with explicit am/pm: "4.50am", "4.30 a.m." -> "4:50 am"
+    def _dot_meridiem(m: re.Match[str]) -> str:
+        h, mins, mer = int(m.group(1)), m.group(2), m.group(3).replace(".", "").lower()
+        return f"{h}:{mins} {mer}"
+
+    out = re.sub(
+        r"\b(1[0-2]|0?[1-9])\.([0-5]\d)\s*([ap]\.?m(?:\.(?!\w)|\b))",
+        _dot_meridiem,
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. Dot-separated times in explicit alarm/clock context without am/pm ("alarm for 4.50", "the 4.30 alarm")
+    if re.search(r"\b(alarm|wake\s+me|a\.?m\.?|p\.?m\.?)\b", out, re.IGNORECASE):
+        out = re.sub(
+            r"\b(for|at|the|my|to|until|til)\s+(1[0-2]|2[0-3]|0?[1-9])\.([0-5]\d)\b",
+            lambda m: f"{m.group(1)} {int(m.group(2))}:{m.group(3)}",
+            out,
+            flags=re.IGNORECASE,
+        )
+
+    # 4. Squished 3- or 4-digit times with am/pm ("450am", "1130 pm") -> "4:50 am", "11:30 pm"
+    def _squished_meridiem(m: re.Match[str]) -> str:
+        raw_digits, mer = m.group(1), m.group(2).replace(".", "").lower()
+        h = int(raw_digits[:-2])
+        mins = raw_digits[-2:]
+        if 1 <= h <= 12 and 0 <= int(mins) <= 59:
+            return f"{h}:{mins} {mer}"
+        return m.group(0)
+
+    out = re.sub(
+        r"\b(\d{3,4})\s*([ap]\.?m(?:\.(?!\w)|\b))",
+        _squished_meridiem,
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 5. Squished 3- or 4-digit times in alarm context ("Cancel the 430 alarm", "alarm for 450")
+    if re.search(r"\b(alarm|wake\s+me)\b", out, re.IGNORECASE):
+        def _squished_alarm(m: re.Match[str]) -> str:
+            prefix, raw_digits = m.group(1), m.group(2)
+            h = int(raw_digits[:-2])
+            mins = raw_digits[-2:]
+            if 1 <= h <= 12 and 0 <= int(mins) <= 59:
+                return f"{prefix} {h}:{mins}"
+            return m.group(0)
+
+        out = re.sub(
+            r"\b(for|at|the|my)\s+(\d{3,4})\b",
+            _squished_alarm,
+            out,
+            flags=re.IGNORECASE,
+        )
+
+        # 6. "half past 4" / "quarter past 4" / "quarter to 5"
+        hour_pat = r"(?:1[0-2]|[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+
+        def _parse_h(tok: str) -> int:
+            return int(tok) if tok.isdigit() else _HOUR_WORDS[tok.lower()]
+
+        out = re.sub(
+            rf"\bhalf\s+past\s+({hour_pat})\b",
+            lambda m: f"{_parse_h(m.group(1))}:30",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            rf"\bquarter\s+(?:past|after)\s+({hour_pat})\b",
+            lambda m: f"{_parse_h(m.group(1))}:15",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            rf"\bquarter\s+(?:to|til|till|of|before)\s+({hour_pat})\b",
+            lambda m: f"{((_parse_h(m.group(1)) - 2) % 12) + 1}:45",
+            out,
+            flags=re.IGNORECASE,
+        )
+
+        # 7. Spoken hour + minute words ("four fifty am", "seven thirty", "eight oh five")
+        min_word_pat = (
+            r"(?:(?:oh|o)\s+(?:one|two|three|four|five|six|seven|eight|nine)"
+            r"|(?:twenty|thirty|forty|fifty)(?:\s+(?:one|two|three|four|five|six|seven|eight|nine))?"
+            r"|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)"
+        )
+
+        def _spoken_hm(m: re.Match[str]) -> str:
+            h = _parse_h(m.group(1))
+            mins = _parse_spoken_minute_phrase(m.group(2))
+            if mins is None:
+                return m.group(0)
+            mer = m.group(3)
+            mer_clean = f" {mer.replace('.', '').lower()}" if mer else ""
+            return f"{h}:{mins:02d}{mer_clean}"
+
+        out = re.sub(
+            rf"\b({hour_pat})\s+({min_word_pat})(?:\s*([ap]\.?m(?:\.(?!\w)|\b)))?",
+            _spoken_hm,
+            out,
+            flags=re.IGNORECASE,
+        )
+
+    # Clean standard "4:50 a.m." / "4:50am" -> consistent "4:50 am"
+    out = re.sub(
+        r"\b([01]?\d|2[0-3]):([0-5]\d)\s*([ap])\.?m(?:\.(?!\w)|\b)",
+        lambda m: f"{int(m.group(1))}:{m.group(2)} {m.group(3).lower()}m",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
+def _extract_explicit_clock_time(user_text: str) -> tuple[int, int, str | None] | None:
+    """Extract an explicit `H:MM [am/pm]` clock time from normalized text if present."""
+    m = re.search(
+        r"\b([01]?\d|2[0-3]):([0-5]\d)(?:\s*([ap])\.?m\.?)?\b",
+        user_text.lower(),
+    )
+    if not m:
+        return None
+    h = int(m.group(1))
+    mins = int(m.group(2))
+    mer = f"{m.group(3)}m" if m.group(3) else None
+    return h, mins, mer
+
 
 def _extract_volume_steps(user_text: str) -> int | None:
     """Deterministically extract an explicit volume step count (1..20) from spoken/typed text."""
@@ -1048,14 +1246,21 @@ def validate_calls(
         elif name == "set_alarm":
             if toolset.alarm_backend is None:
                 return [], "alarm_backend_unavailable"
+            norm_text = normalize_spoken_times(user_text) if user_text else ""
+            # Multi-action alarm commands (e.g. "cancel 4:30 and set 4:50") belong in Stage 3
+            if norm_text and re.search(r"\b(cancel|delete|remove|clear|change|move)\b", norm_text, re.IGNORECASE):
+                return [], "compound_alarm_request"
+
             raw_hour = args.get("hour")
-            raw_minute = args.get("minute", 0)
+            raw_minute = args.get("minute")
             meridiem = args.get("meridiem")
             day = args.get("day")
 
             if not isinstance(raw_hour, (int, float)) or not (0 <= int(raw_hour) <= 23):
                 return [], f"invalid_alarm_hour:{raw_hour}"
-            if not isinstance(raw_minute, (int, float)) or not (0 <= int(raw_minute) <= 59):
+            if raw_minute is not None and (
+                not isinstance(raw_minute, (int, float)) or not (0 <= int(raw_minute) <= 59)
+            ):
                 return [], f"invalid_alarm_minute:{raw_minute}"
             if meridiem is not None and meridiem not in ("am", "pm"):
                 return [], f"invalid_alarm_meridiem:{meridiem}"
@@ -1063,25 +1268,43 @@ def validate_calls(
                 return [], f"invalid_alarm_day:{day}"
 
             hour = int(raw_hour)
-            minute = int(raw_minute)
-            # Verify the alarm hour is actually grounded in the user's utterance (12h or 24h)
-            if user_text:
+            minute = int(raw_minute) if raw_minute is not None else 0
+
+            # Recover explicit H:MM minutes deterministically so "4:50 am" never drops to "4:00 am"
+            explicit_hm = _extract_explicit_clock_time(norm_text) if norm_text else None
+            if explicit_hm is not None:
+                exp_h, exp_m, exp_mer = explicit_hm
+                hour_12_val = hour % 12 or 12
+                if exp_h in (hour, hour_12_val):
+                    if raw_minute is None or minute == 0:
+                        minute = exp_m
+                    elif minute != exp_m:
+                        return [], f"alarm_minute_mismatch:{minute}!={exp_m}"
+                    if meridiem is None and exp_mer is not None:
+                        meridiem = exp_mer
+
+            # Verify the alarm hour and minute are grounded in the normalized utterance
+            if norm_text:
+                lowered_norm = norm_text.lower()
                 hour_12_check = hour % 12 or 12
                 candidates = {str(hour), f"{hour:02d}", str(hour_12_check)}
-                if not any(re.search(rf"\b{re.escape(c)}(?::\d{{2}})?(?:\s*[ap]\.?m\.?)?\b", user_text.lower()) for c in candidates):
+                if not any(
+                    re.search(rf"\b{re.escape(c)}(?::\d{{2}})?(?:\s*[ap]\.?m\.?)?\b", lowered_norm)
+                    for c in candidates
+                ):
                     return [], f"ungrounded_alarm_hour:{hour}"
-                if minute != 0 and not re.search(rf"\b0?{minute}\b", user_text):
+                if minute != 0 and not re.search(rf"(?::|\b)0?{minute}\b", lowered_norm):
                     return [], f"ungrounded_alarm_minute:{minute}"
 
             # Infer am/pm from single-token forms like "7am", "7:30pm", "7 a.m." when omitted
-            if meridiem is None and user_text:
-                lowered_text = user_text.lower()
+            if meridiem is None and norm_text:
+                lowered_text = norm_text.lower()
                 if re.search(r"\b\d{1,2}(?::\d{2})?\s*p\.?m\.?\b", lowered_text):
                     meridiem = "pm"
                 elif re.search(r"\b\d{1,2}(?::\d{2})?\s*a\.?m\.?\b", lowered_text):
                     meridiem = "am"
-            if day is None and user_text:
-                lowered_text = user_text.lower()
+            if day is None and norm_text:
+                lowered_text = norm_text.lower()
                 if re.search(r"\btomorrow\b", lowered_text):
                     day = "tomorrow"
                 elif re.search(r"\btoday\b", lowered_text):

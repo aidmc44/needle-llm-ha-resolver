@@ -75,6 +75,7 @@ DEFAULT_PROMPT = (
 MAX_TOOL_ITERATIONS = 10
 NEEDLE_MAX_NEW_TOKENS = 96
 NEEDLE_REFRESH_INTERVAL_SECONDS = 300  # Check for toolset changes every 5 minutes
+STAGE3_AGENT_TIMEOUT_SECONDS = 30  # Never let a hung Stage 3 LLM wedge a voice satellite
 
 # Domains exposed to Needle's compact tool surface
 LIGHT_DOMAIN = "light"

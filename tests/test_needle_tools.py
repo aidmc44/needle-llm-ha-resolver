@@ -368,3 +368,55 @@ async def test_universal_tv_and_speaker_volume_step_control(
     assert bad_err is not None and "ungrounded_volume_steps" in bad_err
 
 
+@pytest.mark.asyncio
+async def test_normalize_spoken_times_and_alarm_minute_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from homeassistant.core import State
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.needle_llm_agent.needle_tools import normalize_spoken_times
+
+    assert normalize_spoken_times("Set an alarm for 4.50am") == "Set an alarm for 4:50 am"
+    assert (
+        normalize_spoken_times("Cancel the 4.30 a.m. alarm and set an alarm for 4.50 a.m.")
+        == "Cancel the 4:30 am alarm and set an alarm for 4:50 am"
+    )
+    assert normalize_spoken_times("Set the alarm for 4 colon 50 a.m.") == "Set the alarm for 4:50 am"
+    assert normalize_spoken_times("Cancel the 430 alarm.") == "Cancel the 4:30 alarm."
+    assert normalize_spoken_times("Set an alarm for half past 4 am") == "Set an alarm for 4:30 am"
+    assert normalize_spoken_times("Set an alarm for four fifty am") == "Set an alarm for 4:50 am"
+    assert normalize_spoken_times("Set an alarm for quarter to five") == "Set an alarm for 4:45"
+    # Non-time decimals must not be corrupted
+    assert normalize_spoken_times("Temperature is 64.76 degrees") == "Temperature is 64.76 degrees"
+
+    # Fixed local time: 2026-12-05 23:20 -> 4:50 AM is tomorrow (2026-12-06 04:50:00)
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 12, 5, 23, 20, 0, tzinfo=UTC))
+    hass = FakeHass(
+        states=[State("sensor.next_alarm", "unknown", {"friendly_name": "Next alarm"})],
+        exposed={"sensor.next_alarm"},
+    )
+    toolset = build_needle_toolset(hass)
+
+    # Even if Needle omits `minute` on "4.50am", validate_calls recovers :50 deterministically
+    actions, err = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 4, "meridiem": "am"}}],
+        toolset,
+        user_text="Set an alarm for 4.50am",
+    )
+    assert err is None
+    assert actions[0].service_calls[0][2] == {"datetime": "2026-12-06 04:50:00"}
+    assert actions[0].summary_text == "Alarm set for 4:50 AM tomorrow"
+
+    # Compound cancel + set alarm escalates cleanly to Stage 3
+    comp_actions, comp_err = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 4, "minute": 50, "meridiem": "am"}}],
+        toolset,
+        user_text="Cancel the 4.30 a.m. alarm and set an alarm for 4.50 a.m.",
+    )
+    assert comp_actions == []
+    assert comp_err == "compound_alarm_request"
+
+
