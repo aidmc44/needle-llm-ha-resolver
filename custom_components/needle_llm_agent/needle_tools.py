@@ -320,6 +320,72 @@ def toolset_matches_trigger(toolset: NeedleToolset, user_text: str) -> bool:
     return False
 
 
+_HOME_CONTEXT_RE = re.compile(
+    r"\b("
+    r"lights?|lamps?|bulbs?|fixtures?|brightness|dim(?:mer|med)?|"
+    r"switch(?:es)?|plugs?|outlets?|fans?|locks?|unlock|doors?|"
+    r"thermostats?|ac|air\s+conditioner|heat(?:er|ing)?|cool(?:ing)?|hvac|degrees?|"
+    r"blinds?|shades?|curtains?|garage|covers?|"
+    r"tvs?|television|speakers?|displays?|mirror|media|"
+    r"scenes?|scripts?|alarms?|wake\s+me|"
+    r"volume|mute|unmute|louder|quieter|softer|"
+    r"temperature|humidity|battery|sensors?|motion|"
+    r"turn\s+(?:on|off)|switch\s+(?:on|off)|shut\s+off|power\s+(?:on|off)|"
+    r"dark|bright|cold|hot|warm|chilly|freezing"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NON_HOME_QUERY_RE = re.compile(
+    r"^(?:"
+    r"(?:why|who|where|when|explain|define|describe|compare|summarize|translate|calculate|convert|solve)\b|"
+    r"(?:what(?:'s|\s+is|\s+are|\s+was|\s+were|\s+does|\s+do|\s+did))\b|"
+    r"(?:how\s+(?:do|does|did|many|much|far|tall|old|long|to|come))\b|"
+    r"(?:tell\s+me|give\s+me|write\s+me|write\s+a|recommend|suggest|can\s+you\s+explain|do\s+you\s+know)\b"
+    r")"
+    r"|\b(?:"
+    r"weather|forecast|news|wikipedia|restaurants?|nearby|near\s+me|directions|"
+    r"recipes?|jokes?|story|stories|poems?|capital\s+of|population\s+of|history\s+of|meaning\s+of"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_UNSUPPORTED_ALARM_MUTATION_RE = re.compile(
+    r"\b(cancel|delete|remove|clear|change|move|list|show|what)\b.*\balarms?\b"
+    r"|\balarms?\b.*\b(cancel|delete|remove|clear|list)\b",
+    re.IGNORECASE,
+)
+
+
+def is_obvious_non_home_query(toolset: NeedleToolset, user_text: str) -> bool:
+    """Return True when an utterance clearly belongs in Stage 3 without waiting on Needle.
+
+    Never bypasses Needle if any exposed entity/area name or home-control keyword is mentioned,
+    except for alarm mutations Needle does not implement (cancel/delete/list alarms).
+    """
+    if not user_text:
+        return False
+
+    # Needle only sets alarms (not cancel/delete/list) -> send those straight to Stage 3
+    if _UNSUPPORTED_ALARM_MUTATION_RE.search(user_text):
+        return True
+
+    if toolset_matches_trigger(toolset, user_text):
+        return False
+
+    if _HOME_CONTEXT_RE.search(user_text):
+        return False
+
+    lowered = user_text.lower()
+    for mapping in toolset.target_map.values():
+        for label in mapping:
+            clean_label = label.strip().lower()
+            if len(clean_label) >= 3 and re.search(rf"\b{re.escape(clean_label)}\b", lowered):
+                return False
+
+    return bool(_NON_HOME_QUERY_RE.search(user_text))
+
+
 @dataclass(frozen=True)
 class TargetRef:
     """Concrete Home Assistant target resolved from a Needle enum label."""

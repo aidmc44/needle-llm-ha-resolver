@@ -52,6 +52,7 @@ from .const import (
 from .needle_tools import (
     async_execute_actions,
     build_needle_toolset,
+    is_obvious_non_home_query,
     normalize_spoken_times,
     toolset_matches_trigger,
     validate_calls,
@@ -184,6 +185,8 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
                 and not toolset_matches_trigger(toolset, clean_text)
             ):
                 escalation_reason = "multi_turn_followup"
+            elif is_obvious_non_home_query(toolset, clean_text):
+                escalation_reason = "off_topic_fastpath"
             else:
                 needle_res = await runtime.needle_backend.async_route(
                     clean_text,

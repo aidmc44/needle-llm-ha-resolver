@@ -420,3 +420,27 @@ async def test_normalize_spoken_times_and_alarm_minute_recovery(
     assert comp_err == "compound_alarm_request"
 
 
+def test_off_topic_fastpath_skips_general_knowledge_but_keeps_home_commands(
+    sample_hass: FakeHass,
+) -> None:
+    from custom_components.needle_llm_agent.needle_tools import is_obvious_non_home_query
+
+    toolset = build_needle_toolset(sample_hass)
+
+    # Purely off-topic / non-Needle requests skip Needle straight to Stage 3
+    assert is_obvious_non_home_query(toolset, "Why is snow white?") is True
+    assert is_obvious_non_home_query(toolset, "Who won the World Series in 2024?") is True
+    assert is_obvious_non_home_query(toolset, "What is the weather forecast tomorrow?") is True
+    assert is_obvious_non_home_query(toolset, "Tell me a joke") is True
+    assert is_obvious_non_home_query(toolset, "Cancel the 4:30 am alarm") is True
+    assert is_obvious_non_home_query(toolset, "What alarms do I have set?") is True
+
+    # Any home entity, area, or home-control keyword still goes through Needle
+    assert is_obvious_non_home_query(toolset, "What is the status of Kitchen Ceiling?") is False
+    assert is_obvious_non_home_query(toolset, "Why is the living room light on?") is False
+    assert is_obvious_non_home_query(toolset, "Set an alarm for 4:50 am") is False
+    assert is_obvious_non_home_query(toolset, "Turn the volume up on Magic Mirror by 4") is False
+    assert is_obvious_non_home_query(toolset, "What is the temperature in Living Room?") is False
+    assert is_obvious_non_home_query(toolset, "It's freezing in here") is False
+
+
