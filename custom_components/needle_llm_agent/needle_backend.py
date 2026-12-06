@@ -264,8 +264,23 @@ class LocalNeedleBackend:
             latency_ms=elapsed_ms,
         )
 
+    def _warmup_sync(self, toolset: NeedleToolset) -> None:
+        """Load weights and run throwaway 1-token completes to pre-compile Needle grammars."""
+        agent = self._ensure_agent_sync(toolset)
+        tool_names = {t.get("name") for t in toolset.tools}
+        warmup_prompts = ["hello"]
+        if "set_alarm" in tool_names:
+            warmup_prompts.append("set an alarm for 7am")
+        if "adjust_volume" in tool_names:
+            warmup_prompts.append("turn volume up")
+        for prompt in warmup_prompts:
+            try:
+                agent.complete(prompt, max_new_tokens=1)
+            except Exception:
+                _LOGGER.debug("Needle warmup probe '%s' skipped", prompt, exc_info=True)
+
     async def async_warmup(self, toolset: NeedleToolset) -> bool:
-        """Ensure the local Needle 3 agent is built for toolset off the voice request path."""
+        """Ensure the local Needle 3 agent is built and pre-compiled off the voice path."""
         if not toolset.tools:
             return False
 
@@ -275,14 +290,14 @@ class LocalNeedleBackend:
 
             start = time.perf_counter()
             try:
-                await self._hass.async_add_executor_job(self._ensure_agent_sync, toolset)
+                await self._hass.async_add_executor_job(self._warmup_sync, toolset)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Background Needle 3 warmup failed (%s)", err)
                 return False
 
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             _LOGGER.info(
-                "Local Cactus Needle 3 cache warmed (%d tools, %.0f ms)",
+                "Local Cactus Needle 3 cache warmed & pre-compiled (%d tools, %.0f ms)",
                 len(toolset.tools),
                 elapsed_ms,
             )

@@ -265,3 +265,93 @@ async def test_background_refresh_warms_once_and_rebuilds_only_on_change(
     assert created[0].closed is True
 
     await backend.async_close()
+
+
+@pytest.mark.asyncio
+async def test_warmup_precompiles_needle_triggers_and_warms_stage3_once_per_day(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from datetime import UTC, datetime
+
+    from homeassistant.components import conversation
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import State
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.needle_llm_agent import NeedleRuntimeData, async_refresh_toolset
+    from custom_components.needle_llm_agent.const import (
+        CONF_FALLBACK_AGENT_ID,
+        CONF_FALLBACK_MODE,
+        CONF_NEEDLE_ENABLED,
+        FALLBACK_MODE_AGENT,
+    )
+
+    probes: list[tuple[str, int]] = []
+
+    class FakeCactus:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def complete(self, text: str, max_new_tokens: int = 256) -> dict[str, Any]:
+            probes.append((text, max_new_tokens))
+            return {"success": True, "type": "call", "function_calls": [], "confidence": 0.9}
+
+        def close(self) -> None:
+            return None
+
+    fake_mod = types.ModuleType("cactus")
+    fake_mod.Cactus = FakeCactus  # type: ignore[attr-defined]
+    fake_mod.set_threads = MagicMock()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cactus", fake_mod)
+
+    stage3_calls: list[dict[str, Any]] = []
+
+    async def _fake_converse(**kwargs: Any) -> Any:
+        stage3_calls.append(kwargs)
+        return None
+
+    monkeypatch.setattr(conversation, "async_converse", _fake_converse)
+
+    current_day = [datetime(2026, 12, 6, 8, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(dt_util, "now", lambda: current_day[0])
+
+    hass = FakeHass(
+        states=[
+            State("media_player.magic_mirror", "on", {"friendly_name": "Magic Mirror"}),
+            State("sensor.next_alarm", "unknown", {"friendly_name": "Next alarm"}),
+            State("conversation.qwen", "unknown", {"friendly_name": "Qwen"}),
+        ],
+        exposed={"media_player.magic_mirror", "sensor.next_alarm"},
+    )
+    backend = LocalNeedleBackend(hass, cache_dir=str(tmp_path), threads=0)
+    entry = ConfigEntry(
+        options={
+            CONF_NEEDLE_ENABLED: True,
+            CONF_FALLBACK_MODE: FALLBACK_MODE_AGENT,
+            CONF_FALLBACK_AGENT_ID: "conversation.qwen",
+        }
+    )
+    entry.runtime_data = NeedleRuntimeData(needle_backend=backend)
+
+    # First refresh pre-compiles base + set_alarm + adjust_volume (max_new_tokens=1) and warms Stage 3
+    assert await async_refresh_toolset(hass, entry) is True
+    assert probes == [
+        ("hello", 1),
+        ("set an alarm for 7am", 1),
+        ("turn volume up", 1),
+    ]
+    assert len(stage3_calls) == 1
+    assert stage3_calls[0]["agent_id"] == "conversation.qwen"
+    assert "2026-12-06" in stage3_calls[0]["extra_system_prompt"]
+
+    # Same day, same entities -> complete no-op for both Needle and Stage 3
+    assert await async_refresh_toolset(hass, entry) is False
+    assert len(stage3_calls) == 1
+
+    # After midnight rollover -> Stage 3 KV cache refreshes automatically once for the new date
+    current_day[0] = datetime(2026, 12, 7, 0, 5, 0, tzinfo=UTC)
+    assert await async_refresh_toolset(hass, entry) is True
+    assert len(stage3_calls) == 2
+    assert "2026-12-07" in stage3_calls[1]["extra_system_prompt"]
+
+    await backend.async_close()

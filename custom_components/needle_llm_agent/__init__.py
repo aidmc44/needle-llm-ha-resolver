@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from homeassistant.components import conversation as ha_conversation
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_FALLBACK_AGENT_ID,
+    CONF_FALLBACK_MODE,
     CONF_LLAMA_API_KEY,
     CONF_LLAMA_BASE_URL,
     CONF_LLAMA_TIMEOUT,
@@ -23,6 +29,7 @@ from .const import (
     CONF_NEEDLE_THREADS,
     CONF_NEEDLE_URL,
     CONF_NEEDLE_WEIGHTS_PATH,
+    DEFAULT_FALLBACK_AGENT_ID,
     DEFAULT_LLAMA_API_KEY,
     DEFAULT_LLAMA_BASE_URL,
     DEFAULT_LLAMA_TIMEOUT,
@@ -33,8 +40,12 @@ from .const import (
     DEFAULT_NEEDLE_URL,
     DEFAULT_NEEDLE_WEIGHTS_PATH,
     DOMAIN,
+    FALLBACK_MODE_AGENT,
+    FALLBACK_MODE_DIRECT,
     NEEDLE_MODE_HTTP,
     NEEDLE_REFRESH_INTERVAL_SECONDS,
+    STAGE3_WARMUP_TIMEOUT_SECONDS,
+    build_stage3_guidance,
 )
 from .llama_client import LlamaCppClient
 from .needle_backend import HttpNeedleBackend, LocalNeedleBackend, NeedleBackend
@@ -53,6 +64,7 @@ class NeedleRuntimeData:
     llama_client: LlamaCppClient | None = None
     delegated_conversations: deque[str] = field(default_factory=lambda: deque(maxlen=64))
     cached_toolset: NeedleToolset | None = None
+    stage3_warmed_key: str | None = None
 
 
 def _cfg(entry: ConfigEntry, key: str, default: Any) -> Any:
@@ -63,25 +75,96 @@ def _cfg(entry: ConfigEntry, key: str, default: Any) -> Any:
     return default
 
 
+def _get_fallback_agent_id(entry: ConfigEntry) -> str | None:
+    """Resolve the configured Stage 3 HA conversation agent ID, if agent fallback is active."""
+    explicit = _cfg(entry, CONF_FALLBACK_MODE, None)
+    mode = (
+        str(explicit)
+        if explicit in (FALLBACK_MODE_AGENT, FALLBACK_MODE_DIRECT)
+        else (
+            FALLBACK_MODE_AGENT
+            if _cfg(entry, CONF_FALLBACK_AGENT_ID, DEFAULT_FALLBACK_AGENT_ID)
+            else FALLBACK_MODE_DIRECT
+        )
+    )
+    if mode != FALLBACK_MODE_AGENT:
+        return None
+    agent_id = str(_cfg(entry, CONF_FALLBACK_AGENT_ID, DEFAULT_FALLBACK_AGENT_ID) or "").strip()
+    return agent_id or None
+
+
+async def async_warmup_stage3(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    fingerprint: str,
+) -> bool:
+    """Pre-warm the Stage 3 HA conversation agent's KV prompt cache once per day/schema."""
+    runtime: NeedleRuntimeData | None = getattr(entry, "runtime_data", None)
+    if runtime is None:
+        return False
+
+    fallback_agent_id = _get_fallback_agent_id(entry)
+    if not fallback_agent_id or hass.states.get(fallback_agent_id) is None:
+        return False
+
+    now_local = dt_util.now()
+    warm_key = f"{now_local.strftime('%Y-%m-%d')}:{fingerprint}"
+    if runtime.stage3_warmed_key == warm_key:
+        return False
+
+    start = time.perf_counter()
+    try:
+        await asyncio.wait_for(
+            ha_conversation.async_converse(
+                hass=hass,
+                text="Reply with OK only. Do not call any tools.",
+                conversation_id=None,
+                context=Context(),
+                language=getattr(hass.config, "language", "en") or "en",
+                agent_id=fallback_agent_id,
+                extra_system_prompt=build_stage3_guidance(now_local),
+            ),
+            timeout=STAGE3_WARMUP_TIMEOUT_SECONDS,
+        )
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug(
+            "Background Stage 3 KV warmup for %s skipped (%s); will retry next interval",
+            fallback_agent_id,
+            err,
+        )
+        return False
+
+    runtime.stage3_warmed_key = warm_key
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    _LOGGER.info(
+        "Stage 3 conversation agent %s KV cache warmed (%.0f ms)",
+        fallback_agent_id,
+        elapsed_ms,
+    )
+    return True
+
+
 async def async_refresh_toolset(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Rebuild and warm the Needle toolset in the background if exposed entities changed."""
+    """Rebuild and warm Needle + Stage 3 KV cache in the background when needed."""
     runtime: NeedleRuntimeData | None = getattr(entry, "runtime_data", None)
     if runtime is None or not bool(_cfg(entry, CONF_NEEDLE_ENABLED, DEFAULT_NEEDLE_ENABLED)):
         return False
 
     new_toolset = build_needle_toolset(hass)
     current = runtime.cached_toolset
-    if current is not None and current.fingerprint == new_toolset.fingerprint:
-        return False
+    needle_rebuilt = False
+    if current is None or current.fingerprint != new_toolset.fingerprint:
+        _LOGGER.debug(
+            "Needle toolset changed (tools=%d, fingerprint=%s); warming cache in background",
+            len(new_toolset.tools),
+            new_toolset.fingerprint[:10],
+        )
+        await runtime.needle_backend.async_warmup(new_toolset)
+        runtime.cached_toolset = new_toolset
+        needle_rebuilt = True
 
-    _LOGGER.debug(
-        "Needle toolset changed (tools=%d, fingerprint=%s); warming cache in background",
-        len(new_toolset.tools),
-        new_toolset.fingerprint[:10],
-    )
-    await runtime.needle_backend.async_warmup(new_toolset)
-    runtime.cached_toolset = new_toolset
-    return True
+    stage3_warmed = await async_warmup_stage3(hass, entry, new_toolset.fingerprint)
+    return needle_rebuilt or stage3_warmed
 
 
 def _schedule_background_refresh(hass: HomeAssistant, entry: ConfigEntry) -> None:

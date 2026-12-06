@@ -47,6 +47,7 @@ from .const import (
     FALLBACK_MODE_DIRECT,
     MAX_TOOL_ITERATIONS,
     STAGE3_AGENT_TIMEOUT_SECONDS,
+    build_stage3_guidance,
 )
 from .needle_tools import (
     async_execute_actions,
@@ -269,12 +270,7 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
             )
             now_local = dt_util.now()
             # Include local date (not minute) so llama.cpp's system-prompt KV cache stays warm all day
-            stage3_guidance = (
-                f"Current local date: {now_local.strftime('%Y-%m-%d (%A)')}. "
-                "Always use this exact current year/date when setting alarms or schedules. "
-                "Respond in 1 to 2 short plain spoken sentences with no markdown, "
-                "no bullet lists, and no verbose troubleshooting."
-            )
+            stage3_guidance = build_stage3_guidance(now_local)
             combined_extra_prompt = (
                 f"{user_input.extra_system_prompt}\n{stage3_guidance}"
                 if user_input.extra_system_prompt

@@ -76,6 +76,18 @@ MAX_TOOL_ITERATIONS = 10
 NEEDLE_MAX_NEW_TOKENS = 96
 NEEDLE_REFRESH_INTERVAL_SECONDS = 300  # Check for toolset changes every 5 minutes
 STAGE3_AGENT_TIMEOUT_SECONDS = 30  # Never let a hung Stage 3 LLM wedge a voice satellite
+STAGE3_WARMUP_TIMEOUT_SECONDS = 45  # Background KV-cache pre-warm timeout for Stage 3 LLM
+
+
+def build_stage3_guidance(now_local: object) -> str:
+    """Build the date-only Stage 3 system guidance shared by warmup and live requests."""
+    date_str = now_local.strftime("%Y-%m-%d (%A)")  # type: ignore[attr-defined]
+    return (
+        f"Current local date: {date_str}. "
+        "Always use this exact current year/date when setting alarms or schedules. "
+        "Respond in 1 to 2 short plain spoken sentences with no markdown, "
+        "no bullet lists, and no verbose troubleshooting."
+    )
 
 # Domains exposed to Needle's compact tool surface
 LIGHT_DOMAIN = "light"
