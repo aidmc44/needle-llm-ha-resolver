@@ -135,7 +135,7 @@ def evaluate_needle_result(
     # Regex-triggered tools (set_alarm, adjust_volume) are strictly target, direction & value validated
     effective_threshold = confidence_threshold
     if len(calls) == 1 and calls[0].get("name") == "set_alarm":
-        effective_threshold = min(confidence_threshold, 0.30)
+        effective_threshold = min(confidence_threshold, 0.20)
     elif len(calls) == 1 and calls[0].get("name") == "adjust_volume":
         effective_threshold = min(confidence_threshold, 0.15)
 

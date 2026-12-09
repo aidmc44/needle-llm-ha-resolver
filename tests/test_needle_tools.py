@@ -444,3 +444,61 @@ def test_off_topic_fastpath_skips_general_knowledge_but_keeps_home_commands(
     assert is_obvious_non_home_query(toolset, "It's freezing in here") is False
 
 
+def test_clipped_alarm_trigger_and_question_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    from homeassistant.core import State
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.needle_llm_agent.needle_tools import (
+        is_obvious_non_home_query,
+        toolset_matches_trigger,
+    )
+
+    # Late night (11:43 PM): "alarm for 7" should trigger set_alarm and roll to tomorrow 7:00 AM
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 12, 8, 23, 43, 0, tzinfo=UTC))
+    hass = FakeHass(
+        states=[State("sensor.next_alarm", "unknown", {"friendly_name": "Next alarm"})],
+        exposed={"sensor.next_alarm"},
+    )
+    toolset = build_needle_toolset(hass)
+
+    # Clipped Whisper phrases trigger set_alarm and are NOT bypassed as off-topic
+    for phrase in (
+        "So, a little alarm for 7.",
+        "It's an alarm for 7 a.m.",
+        "alarm at 6:30",
+        "an alarm for seven",
+    ):
+        assert toolset_matches_trigger(toolset, phrase) is True
+        assert is_obvious_non_home_query(toolset, phrase) is False
+
+    # Questions/cancellations about alarms STILL bypass Needle straight to Stage 3
+    for non_set in (
+        "Is there an alarm for 7?",
+        "Do I have an alarm for 7 a.m.?",
+        "Cancel the alarm for 7",
+        "When is my next alarm?",
+    ):
+        assert is_obvious_non_home_query(toolset, non_set) is True
+
+    actions, err = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 7}}],
+        toolset,
+        user_text="So, a little alarm for 7.",
+    )
+    assert err is None
+    assert actions[0].service_calls[0][2] == {"datetime": "2026-12-09 07:00:00"}
+    assert actions[0].summary_text == "Alarm set for 7:00 AM tomorrow"
+
+    # Spoken word hour ("seven") is grounded too
+    actions_word, err_word = validate_calls(
+        [{"name": "set_alarm", "arguments": {"hour": 7}}],
+        toolset,
+        user_text="an alarm for seven",
+    )
+    assert err_word is None
+    assert actions_word[0].service_calls[0][2] == {"datetime": "2026-12-09 07:00:00"}
+
+
+

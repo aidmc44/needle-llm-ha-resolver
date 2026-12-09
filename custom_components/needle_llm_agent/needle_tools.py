@@ -351,8 +351,8 @@ _NON_HOME_QUERY_RE = re.compile(
 )
 
 _UNSUPPORTED_ALARM_MUTATION_RE = re.compile(
-    r"\b(cancel|delete|remove|clear|change|move|list|show|what)\b.*\balarms?\b"
-    r"|\balarms?\b.*\b(cancel|delete|remove|clear|list)\b",
+    r"\b(cancel|delete|remove|clear|change|move|list|show|what|stop|dismiss|snooze|turn\s+off|is\s+there|do\s+i\s+have|when(?:'s|\s+is))\b.*\balarms?\b"
+    r"|\balarms?\b.*\b(cancel|delete|remove|clear|list|stop|dismiss|snooze|off)\b",
     re.IGNORECASE,
 )
 
@@ -902,6 +902,7 @@ def build_needle_toolset(hass: HomeAssistant) -> NeedleToolset:
                 ),
                 "triggers": [
                     r"\b(set|add|create|schedule)\b.*\balarm\b",
+                    r"\balarm\s+(?:for|at)\s+(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
                     r"\bwake me up\b",
                 ],
                 "parameters": {
@@ -1313,8 +1314,12 @@ def validate_calls(
             if toolset.alarm_backend is None:
                 return [], "alarm_backend_unavailable"
             norm_text = normalize_spoken_times(user_text) if user_text else ""
-            # Multi-action alarm commands (e.g. "cancel 4:30 and set 4:50") belong in Stage 3
-            if norm_text and re.search(r"\b(cancel|delete|remove|clear|change|move)\b", norm_text, re.IGNORECASE):
+            # Multi-action / query / cancellation alarm commands belong in Stage 3
+            if norm_text and re.search(
+                r"\b(cancel|delete|remove|clear|change|move|stop|dismiss|snooze|turn\s+off|is\s+there|do\s+i\s+have|when(?:'s|\s+is)|what\s+alarms?)\b",
+                norm_text,
+                re.IGNORECASE,
+            ):
                 return [], "compound_alarm_request"
 
             raw_hour = args.get("hour")
@@ -1354,6 +1359,8 @@ def validate_calls(
                 lowered_norm = norm_text.lower()
                 hour_12_check = hour % 12 or 12
                 candidates = {str(hour), f"{hour:02d}", str(hour_12_check)}
+                if hour_word := _NUMBER_WORDS.get(hour_12_check):
+                    candidates.add(hour_word)
                 if not any(
                     re.search(rf"\b{re.escape(c)}(?::\d{{2}})?(?:\s*[ap]\.?m\.?)?\b", lowered_norm)
                     for c in candidates
