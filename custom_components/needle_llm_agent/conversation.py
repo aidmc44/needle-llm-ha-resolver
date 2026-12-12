@@ -55,6 +55,7 @@ from .needle_tools import (
     is_obvious_non_home_query,
     normalize_spoken_times,
     toolset_matches_trigger,
+    try_handle_alarm_query,
     validate_calls,
 )
 
@@ -170,6 +171,32 @@ class NeedleLLMConversationEntity(conversation.ConversationEntity):
 
         raw_clean_text = user_input.text.strip()
         clean_text = normalize_spoken_times(raw_clean_text) if raw_clean_text else ""
+
+        # ------------------------------------------------------------------
+        # Stage 1.5: Deterministic <1 ms alarm-query fast-path (sensor.next_alarm)
+        # ------------------------------------------------------------------
+        if clean_text:
+            fp_start = time.perf_counter()
+            alarm_reply = try_handle_alarm_query(self.hass, clean_text)
+            if alarm_reply is not None:
+                fp_ms = round((time.perf_counter() - fp_start) * 1000.0, 2)
+                assistant_msg = conversation.AssistantContent(
+                    agent_id=user_input.agent_id,
+                    content=alarm_reply,
+                )
+                if hasattr(chat_log, "async_add_assistant_content_without_tools"):
+                    chat_log.async_add_assistant_content_without_tools(assistant_msg)
+                else:
+                    chat_log.content.append(assistant_msg)
+                self._fire_route_event(
+                    {
+                        "route": "fastpath_alarm_query",
+                        "text": user_input.text,
+                        "latency_ms": fp_ms,
+                        "response": alarm_reply,
+                    }
+                )
+                return conversation.async_get_result_from_chat_log(user_input, chat_log)
 
         # ------------------------------------------------------------------
         # Stage 2: Cactus Needle 3 (fast local tool-calling router)

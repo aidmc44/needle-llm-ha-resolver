@@ -354,4 +354,15 @@ async def test_warmup_precompiles_needle_triggers_and_warms_stage3_once_per_day(
     assert len(stage3_calls) == 2
     assert "2026-12-07" in stage3_calls[1]["extra_system_prompt"]
 
+    # Idle keep-alive probe fires only after min_idle_seconds has elapsed
+    toolset = entry.runtime_data.cached_toolset
+    assert toolset is not None
+    before_probes = len(probes)
+    assert await backend.async_keepalive(toolset, min_idle_seconds=900) is False
+    assert len(probes) == before_probes
+
+    backend._last_used_mono -= 1000.0
+    assert await backend.async_keepalive(toolset, min_idle_seconds=900) is True
+    assert probes[-1] == ("hello", 1)
+
     await backend.async_close()

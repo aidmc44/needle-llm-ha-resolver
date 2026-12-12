@@ -13,7 +13,7 @@ import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import NEEDLE_MAX_NEW_TOKENS
+from .const import NEEDLE_KEEPALIVE_IDLE_SECONDS, NEEDLE_MAX_NEW_TOKENS
 from .needle_tools import NeedleToolset
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,6 +48,14 @@ class NeedleBackend(Protocol):
 
     async def async_warmup(self, toolset: NeedleToolset) -> bool:
         """Pre-warm or refresh the backend for the given toolset if its fingerprint changed."""
+
+    async def async_keepalive(
+        self,
+        toolset: NeedleToolset,
+        *,
+        min_idle_seconds: float = NEEDLE_KEEPALIVE_IDLE_SECONDS,
+    ) -> bool:
+        """Run a lightweight idle probe so model pages stay resident in RAM."""
 
     async def async_close(self) -> None:
         """Release any cached resources."""
@@ -183,6 +191,7 @@ class LocalNeedleBackend:
         self._lock = asyncio.Lock()
         self._agent: Any = None
         self._agent_fingerprint: str | None = None
+        self._last_used_mono: float = 0.0
 
     def _ensure_agent_sync(self, toolset: NeedleToolset) -> Any:
         """Create or reuse the warm cactus.Cactus instance on a worker thread."""
@@ -255,6 +264,7 @@ class LocalNeedleBackend:
                     escalation_reason=f"needle_local_exception:{type(err).__name__}",
                     latency_ms=elapsed_ms,
                 )
+            self._last_used_mono = time.monotonic()
 
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return evaluate_needle_result(
@@ -295,11 +305,50 @@ class LocalNeedleBackend:
                 _LOGGER.warning("Background Needle 3 warmup failed (%s)", err)
                 return False
 
+            self._last_used_mono = time.monotonic()
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             _LOGGER.info(
                 "Local Cactus Needle 3 cache warmed & pre-compiled (%d tools, %.0f ms)",
                 len(toolset.tools),
                 elapsed_ms,
+            )
+            return True
+
+    def _keepalive_sync(self) -> None:
+        """Run a 1-token throwaway probe so mmap'd weights stay hot in OS page cache."""
+        if self._agent is not None:
+            self._agent.complete("hello", max_new_tokens=1)
+
+    async def async_keepalive(
+        self,
+        toolset: NeedleToolset,
+        *,
+        min_idle_seconds: float = NEEDLE_KEEPALIVE_IDLE_SECONDS,
+    ) -> bool:
+        """Touch local Needle 3 weights when idle so page eviction never stalls voice commands."""
+        if not toolset.tools or self._agent is None:
+            return False
+        if self._agent_fingerprint != toolset.fingerprint:
+            return False
+        if self._lock.locked():
+            return False
+        now_mono = time.monotonic()
+        if self._last_used_mono > 0 and (now_mono - self._last_used_mono) < min_idle_seconds:
+            return False
+
+        async with self._lock:
+            if self._agent is None or self._agent_fingerprint != toolset.fingerprint:
+                return False
+            start = time.perf_counter()
+            try:
+                await self._hass.async_add_executor_job(self._keepalive_sync)
+            except Exception:
+                _LOGGER.debug("Local Needle 3 keep-alive probe skipped", exc_info=True)
+                return False
+            self._last_used_mono = time.monotonic()
+            _LOGGER.debug(
+                "Local Needle 3 keep-alive probe complete (%.0f ms)",
+                (time.perf_counter() - start) * 1000.0,
             )
             return True
 
@@ -400,6 +449,15 @@ class HttpNeedleBackend:
 
     async def async_warmup(self, toolset: NeedleToolset) -> bool:
         """External HTTP sidecar manages its own warm cache on demand."""
+        return False
+
+    async def async_keepalive(
+        self,
+        toolset: NeedleToolset,
+        *,
+        min_idle_seconds: float = NEEDLE_KEEPALIVE_IDLE_SECONDS,
+    ) -> bool:
+        """External HTTP sidecar manages its own warm cache."""
         return False
 
     async def async_close(self) -> None:

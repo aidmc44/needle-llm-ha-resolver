@@ -386,6 +386,154 @@ def is_obvious_non_home_query(toolset: NeedleToolset, user_text: str) -> bool:
     return bool(_NON_HOME_QUERY_RE.search(user_text))
 
 
+_ALARM_MUTATION_GUARD_RE = re.compile(
+    r"\b("
+    r"set\s+(?:an?|the|my|another|new)\s+alarms?|"
+    r"add|create|schedule|cancel|delete|remove|clear|change|move|"
+    r"stop|dismiss|snooze|turn\s+off|wake\s+me"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ALARM_QUERY_RE = re.compile(
+    r"\b(?:what|which)\s+alarms?\b"
+    r"|\b(when(?:'s|\s+is|\s+are)|what\s+time(?:'s|\s+is|\s+are)|"
+    r"list|show|check|tell\s+me)\b.*\balarms?\b"
+    r"|\b(do\s+i\s+have|is\s+there|are\s+there|any)\b.*\balarms?\b"
+    r"|\bmy\s+(?:next\s+)?alarms?\b.*\b(set\s+for|scheduled\s+for|ring|go\s+off)\b",
+    re.IGNORECASE,
+)
+
+_ALARM_EXISTENCE_CHECK_RE = re.compile(
+    r"^\s*(?:do\s+i\s+have|is\s+there|are\s+there)\b",
+    re.IGNORECASE,
+)
+
+
+def _format_alarm_dt(dt_local: datetime, now_local: datetime) -> str:
+    """Format a local alarm datetime into crisp spoken English."""
+    h12 = dt_local.hour % 12 or 12
+    ampm = "AM" if dt_local.hour < 12 else "PM"
+    time_str = f"{h12}:{dt_local.minute:02d} {ampm}"
+    if dt_local.date() == now_local.date():
+        day_str = "today"
+    elif dt_local.date() == (now_local + timedelta(days=1)).date():
+        day_str = "tomorrow"
+    else:
+        day_str = f"{dt_local.strftime('%A, %B')} {dt_local.day}"
+    return f"{time_str} {day_str}"
+
+
+def _extract_queried_alarm_time(user_text: str) -> tuple[int, int | None, str | None] | None:
+    """Extract an optional queried time from phrases like 'Is there an alarm for 7?' or '7:30 am'."""
+    hm = _extract_explicit_clock_time(user_text)
+    if hm is not None:
+        return hm[0], hm[1], hm[2]
+    m = re.search(
+        r"\b(?:for|at)\s+(1[0-2]|0?[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+        r"(?:\s*([ap])\.?m(?:\.(?!\w)|\b))?",
+        user_text.lower(),
+    )
+    if not m:
+        return None
+    tok = m.group(1)
+    hour = int(tok) if tok.isdigit() else _HOUR_WORDS[tok]
+    mer = f"{m.group(2)}m" if m.group(2) else None
+    return hour, None, mer
+
+
+def _alarm_matches_query(
+    dt_local: datetime,
+    q_hour: int,
+    q_minute: int | None,
+    q_mer: str | None,
+) -> bool:
+    """Return True if a local alarm matches the queried hour/minute/meridiem."""
+    if q_minute is not None and dt_local.minute != q_minute:
+        return False
+    if q_mer == "am":
+        expected_h = 0 if q_hour == 12 else q_hour
+        return dt_local.hour == expected_h
+    if q_mer == "pm":
+        expected_h = 12 if q_hour == 12 else (q_hour + 12 if q_hour < 12 else q_hour)
+        return dt_local.hour == expected_h
+    # No am/pm spoken -> match either 12h clock hour or exact 24h hour
+    return (dt_local.hour % 12 or 12) == (q_hour % 12 or 12)
+
+
+def try_handle_alarm_query(hass: HomeAssistant, user_text: str) -> str | None:
+    """Deterministically answer read-only alarm status queries from sensor.next_alarm in <1 ms."""
+    if not user_text:
+        return None
+    if _ALARM_MUTATION_GUARD_RE.search(user_text):
+        return None
+    if not _ALARM_QUERY_RE.search(user_text):
+        return None
+
+    st = hass.states.get("sensor.next_alarm")
+    if st is None:
+        return None
+
+    raw_times = st.attributes.get("alarm_times")
+    candidates: list[str] = []
+    if isinstance(raw_times, (list, tuple)):
+        candidates = [str(x) for x in raw_times if x]
+    elif st.state not in ("unknown", "unavailable", "none", ""):
+        candidates = [str(st.state)]
+
+    now_local = dt_util.now()
+    parse_fn = getattr(dt_util, "parse_datetime", None)
+    as_local_fn = getattr(dt_util, "as_local", None)
+    parsed: list[datetime] = []
+    for raw in candidates:
+        dt_val = parse_fn(raw) if callable(parse_fn) else None
+        if dt_val is None:
+            try:
+                dt_val = datetime.fromisoformat(raw)
+            except ValueError:
+                continue
+        if dt_val.tzinfo is not None:
+            dt_local = (
+                as_local_fn(dt_val)
+                if callable(as_local_fn)
+                else dt_val.astimezone(now_local.tzinfo)
+            )
+        else:
+            dt_local = dt_val.replace(tzinfo=now_local.tzinfo)
+        if dt_local >= now_local - timedelta(minutes=1):
+            parsed.append(dt_local)
+    parsed.sort()
+
+    is_yes_no = bool(_ALARM_EXISTENCE_CHECK_RE.search(user_text))
+    queried_time = _extract_queried_alarm_time(user_text) if is_yes_no else None
+
+    if not parsed:
+        return "No, you have no active alarms set." if is_yes_no else "You have no active alarms set."
+
+    formatted = [_format_alarm_dt(dt_l, now_local) for dt_l in parsed]
+
+    if queried_time is not None:
+        q_h, q_m, q_mer = queried_time
+        matched = [
+            _format_alarm_dt(dt_l, now_local)
+            for dt_l in parsed
+            if _alarm_matches_query(dt_l, q_h, q_m, q_mer)
+        ]
+        if matched:
+            return f"Yes, you have an alarm set for {matched[0]}."
+        return f"No, you don't have an alarm for that time. Your next alarm is set for {formatted[0]}."
+
+    if len(formatted) == 1:
+        if is_yes_no:
+            return f"Yes, you have an alarm set for {formatted[0]}."
+        return f"Your alarm is set for {formatted[0]}."
+
+    joined = ", ".join(formatted[:-1]) + f" and {formatted[-1]}"
+    if is_yes_no:
+        return f"Yes, you have {len(formatted)} alarms set: {joined}."
+    return f"You have {len(formatted)} alarms set: {joined}."
+
+
 @dataclass(frozen=True)
 class TargetRef:
     """Concrete Home Assistant target resolved from a Needle enum label."""

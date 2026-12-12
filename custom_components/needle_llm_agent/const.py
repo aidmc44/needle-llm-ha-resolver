@@ -75,6 +75,7 @@ DEFAULT_PROMPT = (
 MAX_TOOL_ITERATIONS = 10
 NEEDLE_MAX_NEW_TOKENS = 96
 NEEDLE_REFRESH_INTERVAL_SECONDS = 300  # Check for toolset changes every 5 minutes
+NEEDLE_KEEPALIVE_IDLE_SECONDS = 900  # Touch Needle weights after 15 min idle to prevent page eviction
 STAGE3_AGENT_TIMEOUT_SECONDS = 30  # Never let a hung Stage 3 LLM wedge a voice satellite
 STAGE3_WARMUP_TIMEOUT_SECONDS = 45  # Background KV-cache pre-warm timeout for Stage 3 LLM
 

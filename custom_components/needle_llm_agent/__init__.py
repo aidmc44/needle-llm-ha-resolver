@@ -162,6 +162,10 @@ async def async_refresh_toolset(hass: HomeAssistant, entry: ConfigEntry) -> bool
         await runtime.needle_backend.async_warmup(new_toolset)
         runtime.cached_toolset = new_toolset
         needle_rebuilt = True
+    else:
+        keepalive_fn = getattr(runtime.needle_backend, "async_keepalive", None)
+        if callable(keepalive_fn):
+            await keepalive_fn(new_toolset)
 
     stage3_warmed = await async_warmup_stage3(hass, entry, new_toolset.fingerprint)
     return needle_rebuilt or stage3_warmed

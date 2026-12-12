@@ -501,4 +501,77 @@ def test_clipped_alarm_trigger_and_question_guards(monkeypatch: pytest.MonkeyPat
     assert actions_word[0].service_calls[0][2] == {"datetime": "2026-12-09 07:00:00"}
 
 
+def test_deterministic_alarm_query_fastpath(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    from homeassistant.core import State
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.needle_llm_agent.needle_tools import try_handle_alarm_query
+
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 12, 12, 0, 5, 0, tzinfo=UTC))
+    monkeypatch.setattr(dt_util, "as_local", lambda d: d, raising=False)
+    monkeypatch.setattr(
+        dt_util,
+        "parse_datetime",
+        datetime.fromisoformat,
+        raising=False,
+    )
+
+    # 1. Single active alarm today
+    hass_one = FakeHass(
+        states=[
+            State(
+                "sensor.next_alarm",
+                "2026-12-12T07:00:00+00:00",
+                {"alarm_times": ["2026-12-12T07:00:00+00:00"], "alarms_count": 1},
+            )
+        ]
+    )
+    assert try_handle_alarm_query(hass_one, "When's my alarm set for?") == "Your alarm is set for 7:00 AM today."
+    assert try_handle_alarm_query(hass_one, "What time is my alarm for?") == "Your alarm is set for 7:00 AM today."
+    assert try_handle_alarm_query(hass_one, "Is there an alarm for 7?") == "Yes, you have an alarm set for 7:00 AM today."
+    assert try_handle_alarm_query(hass_one, "Do I have an alarm for 8?") == (
+        "No, you don't have an alarm for that time. Your next alarm is set for 7:00 AM today."
+    )
+
+    # 2. No active alarms
+    hass_none = FakeHass(
+        states=[State("sensor.next_alarm", "unknown", {"alarm_times": [], "alarms_count": 0})]
+    )
+    assert try_handle_alarm_query(hass_none, "What time is my alarm for?") == "You have no active alarms set."
+    assert try_handle_alarm_query(hass_none, "Do I have any alarms?") == "No, you have no active alarms set."
+
+    # 3. Multiple active alarms
+    hass_multi = FakeHass(
+        states=[
+            State(
+                "sensor.next_alarm",
+                "2026-12-12T07:00:00+00:00",
+                {
+                    "alarm_times": [
+                        "2026-12-12T07:00:00+00:00",
+                        "2026-12-13T08:30:00+00:00",
+                    ],
+                    "alarms_count": 2,
+                },
+            )
+        ]
+    )
+    assert try_handle_alarm_query(hass_multi, "What alarms do I have set?") == (
+        "You have 2 alarms set: 7:00 AM today and 8:30 AM tomorrow."
+    )
+
+    # 4. Never intercepts mutations or non-alarm queries
+    for non_query in (
+        "Set an alarm for 7 am",
+        "Cancel the alarm for 7",
+        "Stop the alarm",
+        "Why is snow white?",
+        "Turn off the lamp",
+    ):
+        assert try_handle_alarm_query(hass_one, non_query) is None
+
+
+
 
